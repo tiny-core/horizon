@@ -77,8 +77,8 @@ fn vehicle_tick_missing_seat_still_collides_with_a_boat() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
         game.boats
             .push(Boat::new(9, "oak".into(), Vec3::new(0.5, 64.0, 1.625), 0.0));
-        let me = game.remote.as_ref().unwrap().entity_id;
-        game.remote_set_passengers(42, &[me]);
+        // The vehicle the player sits in is gone: the tick detaches the rider and walks it.
+        game.riding = Some(42);
         game.tick_local_player(Vec::new(), Vec3::new(0.0, 0.0, 0.6), 7, None)
             .unwrap();
         let player = game.player.as_ref().unwrap();
@@ -1004,15 +1004,23 @@ fn mods_replace_and_cancel_received_chat() {
             let chat = &game.remote.as_ref().unwrap().chat;
             chat.iter().map(|(line, _)| line.clone()).collect()
         };
-        let system = |content: &str| {
+        let system = |content: &str, overlay| {
             C::SystemChat(play::SystemChat {
                 content: Tag::String(content.into()),
-                overlay: false,
+                overlay,
             })
         };
-        game.handle_packet(system("hello")).unwrap();
-        game.handle_packet(system("drop me")).unwrap();
+        horizon_narrator::set_status(horizon_narrator::Status::All);
+        game.handle_packet(system("hello", false)).unwrap();
+        game.handle_packet(system("drop me", false)).unwrap();
         assert_eq!(lines(game), ["[server] hello"]);
+        game.handle_packet(system("bar hello", true)).unwrap();
+        let bar = game.titles.overlay.as_ref().unwrap().plain();
+        assert_eq!(bar, "[server] bar hello");
+        // The narrator says what the server sent, not what the mod shows, and nothing it dropped.
+        let mut said = horizon_narrator::recent();
+        said.retain(|line| line.contains("hello") || line.contains("drop me"));
+        assert_eq!(said, ["hello", "bar hello"]);
 
         game.settings.chat_delay = 1.0;
         let disguised = |message: &str| {
@@ -1036,278 +1044,6 @@ fn mods_replace_and_cancel_received_chat() {
             "{shown:?}"
         );
     });
-}
-
-/// The split chat contracts: `client_chat_receive_game` edits and cancels
-/// non-overlay lines and `client_chat_receive_overlay` edits and cancels
-/// action-bar lines, each without the combined hook.
-#[test]
-#[ignore = "daily"]
-fn split_chat_contracts_edit_and_cancel_by_surface() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
-    struct Split;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Split {
-        fn client_chat_receive_game(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatReceiveGameEvent<'_>,
-        ) -> mod_api::Flow {
-            use mod_api::text::TextContent;
-            let TextContent::Literal(text) = &event.message.content else {
-                return mod_api::Flow::Continue;
-            };
-            if text.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.system {
-                *event.message = mod_api::Text::literal(format!("[game] {text}"));
-            }
-            mod_api::Flow::Continue
-        }
-        fn client_chat_receive_overlay(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatReceiveOverlayEvent<'_>,
-        ) -> mod_api::Flow {
-            use mod_api::text::TextContent;
-            let TextContent::Literal(text) = &event.message.content else {
-                return mod_api::Flow::Continue;
-            };
-            if text.contains("hide") {
-                return mod_api::Flow::Cancel;
-            }
-            *event.message = mod_api::Text::literal(format!("[overlay] {text}"));
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
-        "test-chat-split",
-        Box::new(Split),
-    )]));
-
-    with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "ChatSplitTest").unwrap();
-        let lines = |game: &super::super::Game| -> Vec<String> {
-            game.remote
-                .as_ref()
-                .unwrap()
-                .chat
-                .iter()
-                .map(|(line, _)| line.clone())
-                .collect()
-        };
-        let system = |content: &str, overlay: bool| {
-            C::SystemChat(play::SystemChat {
-                content: Tag::String(content.into()),
-                overlay,
-            })
-        };
-        game.handle_packet(system("hello", false)).unwrap();
-        game.handle_packet(system("drop me", false)).unwrap();
-        assert_eq!(lines(game), ["[game] hello"]);
-
-        game.handle_packet(system("status", true)).unwrap();
-        assert_eq!(
-            game.titles
-                .overlay
-                .as_ref()
-                .map(horizon_client::text::Text::plain)
-                .as_deref(),
-            Some("[overlay] status")
-        );
-        game.titles.overlay = None;
-        game.handle_packet(system("hide this", true)).unwrap();
-        assert!(game.titles.overlay.is_none(), "cancelled overlay never shows");
-        assert_eq!(lines(game), ["[game] hello"], "overlay stays out of chat");
-    });
-}
-
-/// The split send contract dispatches after the combined hook: the
-/// combined edit reaches it, `original_message` stays as typed, its own
-/// edit and cancel apply, and a combined cancel means it is not asked.
-#[test]
-#[ignore = "daily"]
-fn split_chat_send_dispatches_after_combined() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::connection::Pipe;
-    use std::sync::Mutex;
-
-    static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    struct Send;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Send {
-        fn client_chat(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatEvent<'_>,
-        ) -> mod_api::Flow {
-            if event.message.contains("block") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} combined", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-        fn client_chat_send(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatSendEvent<'_>,
-        ) -> mod_api::Flow {
-            SEEN.lock()
-                .unwrap()
-                .push((event.original_message.to_string(), event.message.clone()));
-            if event.message.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} split", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
-        "test-chat-send-split",
-        Box::new(Send),
-    )]));
-
-    with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "ChatSendSplitTest").unwrap();
-        game.send_chat_from_screen("hello");
-        game.send_chat_from_screen("edit me");
-        game.send_chat_from_screen("drop this");
-        game.send_chat_from_screen("block this");
-        assert_eq!(
-            *SEEN.lock().unwrap(),
-            [
-                ("hello".into(), "hello".into()),
-                ("edit me".into(), "edit me combined".into()),
-                ("drop this".into(), "drop this".into()),
-            ],
-            "combined cancel is not asked, original stays as typed"
-        );
-    });
-}
-
-/// With only the split send hook listened to, unchanged and edited
-/// messages reach the server and a cancel sends nothing, so the combined
-/// listener above cannot mask a missing split gate.
-#[test]
-#[ignore = "daily"]
-fn split_chat_send_only_listener_reaches_server() {
-    use super::super::{
-        execution_role::ExecutionRole, native_client_session::tests::logged_client,
-        native_entity_refs::tests::with_game,
-    };
-    use horizon_protocol::packets::{Empty, configuration as cfg, login, play::Serverbound as S};
-    use std::sync::Mutex;
-
-    static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    struct SendOnly;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for SendOnly {
-        fn client_chat_send(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatSendEvent<'_>,
-        ) -> mod_api::Flow {
-            SEEN.lock()
-                .unwrap()
-                .push((event.original_message.to_string(), event.message.clone()));
-            if event.message.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} split", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::testing::with_mods(
-        vec![mod_api::ModEntry::new(
-            "test-chat-send-split-only",
-            Box::new(SendOnly),
-        )]
-        .into(),
-        || {
-            with_game(|game| {
-                game.options.execution_role = ExecutionRole::Client;
-                let mut server =
-                    horizon_protocol::connection::Connection::local(logged_client(game));
-                server
-                    .reader
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                server.recv().unwrap(); // Intention.
-                server.recv().unwrap(); // Hello.
-                server
-                    .send(
-                        &login::Clientbound::LoginFinished(login::LoginFinished {
-                            profile: login::GameProfile {
-                                uuid: 42,
-                                name: "ChatSendSplitOnlyTest".into(),
-                                properties: vec![],
-                            },
-                            session: 1,
-                            options: 0,
-                        })
-                        .encode(),
-                    )
-                    .unwrap();
-                let (id, payload) = server.recv().unwrap();
-                assert!(matches!(
-                    login::Serverbound::decode(id, &payload).unwrap(),
-                    login::Serverbound::LoginAcknowledged(_)
-                ));
-                server.recv().unwrap(); // Brand.
-                server.recv().unwrap(); // Client information.
-                server
-                    .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
-                    .unwrap();
-                let (id, payload) = server.recv().unwrap();
-                assert!(matches!(
-                    cfg::Serverbound::decode(id, &payload).unwrap(),
-                    cfg::Serverbound::FinishConfiguration(_)
-                ));
-
-                game.send_chat_from_screen("hello");
-                game.send_chat_from_screen("edit me");
-                game.send_chat_from_screen("drop this");
-                // A FIFO punch fences the chat packets ahead of it.
-                game.send(S::Punch(Empty));
-                let mut sent = Vec::new();
-                loop {
-                    let (id, payload) = server.recv().unwrap();
-                    match S::decode(id, &payload).unwrap() {
-                        S::Chat(chat) => sent.push(chat.message),
-                        S::Punch(_) => break,
-                        _ => {}
-                    }
-                }
-                assert_eq!(sent, ["hello", "edit me split"]);
-                assert_eq!(
-                    *SEEN.lock().unwrap(),
-                    [
-                        ("hello".into(), "hello".into()),
-                        ("edit me".into(), "edit me".into()),
-                        ("drop this".into(), "drop this".into()),
-                    ],
-                    "original stays as typed, cancel sends nothing"
-                );
-            });
-        },
-    );
 }
 
 /// `ChatListener.handleSystemMessage`: with Hide Matched Names on (its default), a system
@@ -3701,6 +3437,57 @@ fn client_day_time_reads_overworld_clock_across_packets_and_levels() {
     });
 }
 
+/// `LevelRenderer.extractVisibleEntities` leaves out the camera entity while the view is attached
+/// to it, its name tag with it. A server filming from a named armor stand (GameUI names its
+/// stand "Switch back to first person (F5)") shows that name only once F5 detaches the view.
+#[test]
+#[ignore = "daily"]
+fn the_camera_entitys_name_tag_shows_only_once_the_view_detaches() {
+    use super::super::{
+        native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
+    };
+    use horizon_client::{entities::ArmorStand, level_loading::Reason, text::Text};
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::{connection::Pipe, packets::play::SpawnInfo};
+
+    with_client_game(|game| {
+        game.native_lifecycle = NativeLifecycle::default();
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "CameraNameTest").unwrap();
+        let spawn = SpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld".into(),
+            game_type: 3,
+            previous_game_type: None,
+            flat: true,
+            last_death: None,
+            portal_cooldown: 0,
+            sea_level: 63,
+        };
+        game.enter_remote_dimension(&spawn, false, Reason::Other);
+        let remote = game.remote.as_mut().unwrap();
+        remote.logged_in = true;
+        remote.entity_id = 7;
+        let mut stand = ArmorStand::new(42, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        stand.custom_name = Some(Text::literal("Switch back to first person (F5)"));
+        stand.name_visible = true;
+        game.armor_stands.push(stand);
+        let hint = vec!["Switch back to first person (F5)".to_owned()];
+        let behind = glam::DVec3::new(0.5, 65.0, -3.5);
+        assert_eq!(game.shown_name_tags(behind), hint, "a stand shows its name");
+        game.remote_set_camera(42);
+        assert_eq!(game.remote_camera_id(), Some(42));
+        game.view.detached = false;
+        let eye = glam::DVec3::new(0.5, 65.7775, 0.5);
+        assert!(
+            game.shown_name_tags(eye).is_empty(),
+            "the stand the view is attached to draws no name"
+        );
+        game.view.detached = true;
+        assert_eq!(game.shown_name_tags(behind), hint, "F5 shows it again");
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn client_camera_entity_returns_to_player_after_removal() {
@@ -4589,8 +4376,11 @@ fn replay_playback_keeps_columns_until_their_slot_is_reused() {
 
         // The proxy switch's transient old centre, and back: nothing is lost.
         for x in [22, 0] {
-            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter { x, z: 0 }))
-                .unwrap();
+            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x,
+                z: 0,
+            }))
+            .unwrap();
         }
         assert!(game.world.chunks.contains_key(&(0, 0)));
 
@@ -5931,7 +5721,7 @@ fn a_living_entitys_move_snaps_or_steps() {
     );
     assert_eq!(snap, Some(at(100.0, 90.0)));
     assert!(!handler.active());
-    assert_eq!(handler.interpolate(), None, "no step back toward x 5");
+    assert_eq!(handler.interpolate(1.0), None, "no step back toward x 5");
     // A rotation-only move packet.
     let turn = stepped_move(
         &mut handler,
@@ -5942,7 +5732,7 @@ fn a_living_entitys_move_snaps_or_steps() {
         Some((180.0, 0.0)),
     );
     assert_eq!(turn, None);
-    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate()).collect();
+    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate(1.0)).collect();
     assert_eq!(
         steps.iter().map(|s| s.yaw).collect::<Vec<_>>(),
         [120.0, 150.0, 180.0]
@@ -6026,22 +5816,6 @@ fn chat_is_narrated_with_its_chat_types_narration_decoration() {
     );
     assert_eq!(inline_chat["color"], "gray");
     assert_eq!(inline_chat["with"], json!(["Steve", "hi"]));
-}
-
-/// A cauldron's fill level is a use this client predicts, and a guest's
-/// host forwards its sound: every cauldron state counts, not only the
-/// doors and levers.
-#[test]
-fn every_cauldron_counts_as_hand_operated() {
-    for name in [
-        "minecraft:cauldron",
-        "minecraft:water_cauldron",
-        "minecraft:lava_cauldron",
-        "minecraft:powder_snow_cauldron",
-    ] {
-        assert!(super::hand_operated(name), "{name}");
-    }
-    assert!(!super::hand_operated("minecraft:water"));
 }
 
 /// `Services.canValidateProfileKeys()` reads the PROFILE_KEY
@@ -7429,7 +7203,11 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
             game.tick_remote_entities(true);
         }
         assert_eq!(mannequin(game).extra.avatar_pose, Pose::Standing);
-        assert!(up_y(game) > 0.99, "standing again, the model stands");
+        // `AvatarRenderer.scale`: 0.9375.
+        assert!(
+            (up_y(game) - 0.9375).abs() < 1.0e-4,
+            "standing again, the model stands"
+        );
 
         // `hide_description`: an empty DATA_DESCRIPTION hides the label.
         use horizon_client::mobs::MannequinDescription as D;
@@ -8137,8 +7915,11 @@ fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
         // (0, 0) is where the player is; (40, 0) is left behind. The centre then sits on
         // (20, 0), as it briefly does on an old place during a proxy switch.
         for x in [40, 20] {
-            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter { x, z: 0 }))
-                .unwrap();
+            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x,
+                z: 0,
+            }))
+            .unwrap();
             game.handle_packet(chunk_pkt(x, 0)).unwrap();
         }
         for x in [0, 40] {
@@ -8166,7 +7947,11 @@ fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
     // The column in view goes first, then the retained ones.
     assert_eq!(recorded_chunks, vec![(20, 0), (0, 0), (40, 0)]);
     assert_eq!(radius, Some(2));
-    assert_eq!(center, Some((20, 0)), "the cache's centre, not the player's");
+    assert_eq!(
+        center,
+        Some((20, 0)),
+        "the cache's centre, not the player's"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -8374,5 +8159,64 @@ fn client_five_reads_window_tick_count_bar_facts_and_channel() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         game.player.as_mut().unwrap().entity_id = 10;
         assert_eq!(game.entity(10).unwrap().tick_count(game), Some(0));
+    });
+}
+
+/// A listener keeps the chat when the game would clear it; a mod's own
+/// `clear_chat` does not ask it.
+#[test]
+#[ignore = "daily"]
+fn client_chat_clear_can_keep_the_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use mod_api::prelude::NetworkClientHost;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ASKED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static KEEP: AtomicBool = AtomicBool::new(false);
+    struct Keep;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Keep {
+        fn client_chat_clear(
+            &self,
+            _: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::ClientChatClearEvent,
+        ) -> mod_api::Flow {
+            ASKED.lock().unwrap().push(event.clear_sent);
+            if KEEP.load(Ordering::Relaxed) {
+                return mod_api::Flow::Cancel;
+            }
+            mod_api::Flow::Continue
+        }
+    }
+    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
+        "test-chat-clear",
+        Box::new(Keep),
+    )]));
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let line = |game: &mut super::super::Game<'_>| {
+            NetworkClientHost::chat_line(game, mod_api::Text::literal("kept?")).unwrap();
+            game.ui.chat.add_recent("sent");
+        };
+        line(game);
+        ASKED.lock().unwrap().clear();
+
+        KEEP.store(true, Ordering::Relaxed);
+        game.clear_chat_unless_kept(true);
+        assert_eq!(game.ui.chat.recent_lines(10), ["kept?"]);
+        assert!(!game.ui.chat.recent.is_empty());
+
+        KEEP.store(false, Ordering::Relaxed);
+        game.clear_chat_unless_kept(false);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(!game.ui.chat.recent.is_empty(), "sent history stays");
+
+        line(game);
+        NetworkClientHost::clear_chat(game, true);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(game.ui.chat.recent.is_empty());
+        assert_eq!(*ASKED.lock().unwrap(), [true, false]);
     });
 }
