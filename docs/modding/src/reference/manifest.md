@@ -50,7 +50,7 @@ refuses the package's content. Unknown fields refuse the manifest. Native mods m
 
 | Field | Type | Rule |
 | --- | --- | --- |
-| `game` | string | not empty, the Minecraft version (`"26.3"`) |
+| `game` | string | not empty, the Minecraft version (`"26.4.1"`) |
 | `horizon` | string | the exact Horizon commit, 40 lowercase hex characters |
 | `mixins` | string | the exact horizon-mixins commit, 40 lowercase hex characters |
 | `module` | array of tables | optional support modules, written as `[[native.module]]` |
@@ -109,7 +109,8 @@ Without it, `unload_world` is refused with `NotPermitted`, whatever other mods d
 
 Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. On a server it is
 half of the permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and
-by default none does. On a client it reaches public hosts only. See
+by default none does. On a client it reaches public hosts only, and `host.http_get_with_limit` can ask for a larger
+body. See
 [HTTP requests](../how-to/world/http-requests.md) and [WebSockets](../how-to/world/websockets.md).
 
 ```toml

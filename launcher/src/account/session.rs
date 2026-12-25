@@ -67,6 +67,20 @@ impl Status {
         }
     }
 
+    /// This status from a process that ends now: a renewed sign-in only it has (`unsaved`,
+    /// [`take_unsaved`]) is gone with it, so the account isn't ready.
+    pub fn after_this_process(mut self, unsaved: Option<String>) -> Self {
+        if let Some(said) = unsaved {
+            if self.state == State::Ready {
+                self.state = State::Retry;
+                self.message = said;
+            } else {
+                self.message = format!("{}\n{said}", self.message);
+            }
+        }
+        self
+    }
+
     fn failed(message: &str) -> Self {
         Self {
             state: if message == DAMAGED_SIGN_IN {
@@ -257,15 +271,33 @@ pub fn now_secs() -> u64 {
     now()
 }
 
+/// A finished refresh or recheck and whether it saved a changed profile name or skin to
+/// accounts.json.
+#[derive(Clone, Debug)]
+pub struct Refreshed {
+    /// Safe to show or serialize, as [`Status`].
+    pub status: Status,
+    /// The account's saved name or skin changed: the window reloads its account list.
+    pub profile_changed: bool,
+}
+
 /// Asks the services again whether `who` owns the game (and for its profile), renewing its token
 /// only when due: after a Play that started on the kept answer. A "no" is kept, and blocks the
 /// next Play.
 pub fn recheck_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Status, String> {
+    recheck_with_progress_tracked(who, progress).map(|refreshed| refreshed.status)
+}
+
+/// [`recheck_with_progress`], also saying whether the profile saved to accounts.json changed.
+pub fn recheck_with_progress_tracked(
+    who: &str,
+    progress: &dyn Fn(Phase),
+) -> Result<Refreshed, String> {
     let account = Accounts::load()
         .find(who)
         .cloned()
         .ok_or("That account isn't signed in.")?;
-    Ok(refresh_account(
+    Ok(refresh_account_tracked(
         &Endpoints::live(),
         client_id().as_deref(),
         store(),
@@ -284,11 +316,19 @@ pub fn refresh(who: &str) -> Result<Status, String> {
 }
 
 pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Status, String> {
+    refresh_with_progress_tracked(who, progress).map(|refreshed| refreshed.status)
+}
+
+/// [`refresh_with_progress`], also saying whether the profile saved to accounts.json changed.
+pub fn refresh_with_progress_tracked(
+    who: &str,
+    progress: &dyn Fn(Phase),
+) -> Result<Refreshed, String> {
     let account = Accounts::load()
         .find(who)
         .cloned()
         .ok_or("That account isn't signed in.")?;
-    Ok(refresh_account(
+    Ok(refresh_account_tracked(
         &Endpoints::live(),
         client_id().as_deref(),
         store(),
@@ -321,6 +361,20 @@ pub(super) fn refresh_account(
     renew: bool,
     progress: &dyn Fn(Phase),
 ) -> Status {
+    refresh_account_tracked(ep, client_id, store, account, accounts, renew, progress).status
+}
+
+/// [`refresh_account`], also saying whether a new profile name or skin was saved.
+pub(super) fn refresh_account_tracked(
+    ep: &Endpoints,
+    client_id: Option<&str>,
+    store: &dyn SecretStore,
+    account: &Account,
+    accounts: &Path,
+    renew: bool,
+    progress: &dyn Fn(Phase),
+) -> Refreshed {
+    let mut profile_changed = false;
     let result = (|| {
         progress(Phase::Queued);
         let _operation = lock(store)?;
@@ -342,7 +396,7 @@ pub(super) fn refresh_account(
                         .any(|a| a.uuid == renewed.uuid && *a != renewed)
                     {
                         saved.update(renewed);
-                        let _ = saved.save_to(accounts);
+                        profile_changed = saved.save_to(accounts).is_ok();
                     }
                     (Status::from_secrets(Some(&s)), s)
                 }
@@ -361,7 +415,7 @@ pub(super) fn refresh_account(
         if before != after {
             progress(Phase::Saving);
         }
-        if before != after && store.set(&account.uuid, &after).is_err() {
+        if before != after && keep_renewed(store, &account.uuid, &account.name, &after).is_err() {
             status.state = State::Retry;
             status.message =
                 "The renewed sign-in could not be saved in the keychain. Unlock it and retry."
@@ -369,7 +423,10 @@ pub(super) fn refresh_account(
         }
         Ok::<_, String>(status)
     })();
-    result.unwrap_or_else(|e| Status::failed(&e))
+    Refreshed {
+        status: result.unwrap_or_else(|e| Status::failed(&e)),
+        profile_changed,
+    }
 }
 
 /// Renew `who` for a game already running (a server refused its session, or a splitscreen

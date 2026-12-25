@@ -763,6 +763,12 @@ impl Game<'_> {
         self.entity_tree_may_travel(id, to, cause, &mut Vec::new())
     }
 
+    /// Whether a mod hears of an entity about to change level.
+    pub(super) fn native_hears_travel(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
+    }
+
     fn entity_tree_may_travel(
         &mut self,
         id: u32,
@@ -770,9 +776,7 @@ impl Game<'_> {
         cause: TravelCause,
         visited: &mut Vec<u32>,
     ) -> bool {
-        if !self.native_authoritative()
-            || !mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
-        {
+        if !self.native_hears_travel() {
             return true;
         }
         let Some(epoch) = self.native_lifecycle.epoch() else {
@@ -1674,16 +1678,17 @@ impl Game<'_> {
                             g.tp_held = true;
                         });
                     }
-                    self.regions
-                        .tasks
-                        .note_gateway(super::region_tasks::GatewayHandoff {
+                    self.regions.tasks.note_gateway(
+                        super::region_tasks::GatewayHandoff {
                             conn,
                             dim: self.dim,
                             job,
                             destination: at,
                             origin,
                             since: self.regions.tasks.now(),
-                        });
+                        },
+                        self.regions.abandoned.as_deref(),
+                    );
                 }
                 self.teleport_player_task(
                     uuid,
@@ -1761,11 +1766,10 @@ impl Game<'_> {
             .filter(|g| host.hub.here(g))
             .map(|g| g.conn)
             .collect();
-        for note in self
-            .regions
-            .tasks
-            .take_gateways(|n| n.dim == dim && held.contains(&n.conn))
-        {
+        for note in self.regions.tasks.take_gateways(
+            |n| n.dim == dim && held.contains(&n.conn),
+            self.regions.abandoned.as_deref(),
+        ) {
             if let Some(c) = note.job.source_chunk()
                 && self.foreign_chunk_owner(dim, c).is_none()
                 && !self.end.areas.contains(&c)
@@ -2272,6 +2276,7 @@ impl Game<'_> {
                         uuid,
                         move |owner| owner.teleport_player_task(uuid, arrival),
                         None,
+                        self.regions.abandoned.as_deref(),
                     );
                     continue;
                 }
@@ -3332,16 +3337,25 @@ pub(super) mod credits_respawn_tests {
             2,
         );
         guest.dimension = "minecraft:overworld".into();
-        guest.saved = Some(horizon_core::nbt::Tag::compound([(
-            "NeoForgeData",
-            horizon_core::nbt::Tag::compound([
-                ("outside", horizon_core::nbt::Tag::Int(1)),
-                (
-                    "PlayerPersisted",
-                    horizon_core::nbt::Tag::compound([("inside", horizon_core::nbt::Tag::Int(2))]),
-                ),
-            ]),
-        )]));
+        guest.saved = Some(horizon_core::nbt::Tag::compound([
+            (
+                "raid_omen_position",
+                horizon_core::nbt::Tag::IntArray(vec![1, 64, 2]),
+            ),
+            (
+                "NeoForgeData",
+                horizon_core::nbt::Tag::compound([
+                    ("outside", horizon_core::nbt::Tag::Int(1)),
+                    (
+                        "PlayerPersisted",
+                        horizon_core::nbt::Tag::compound([(
+                            "inside",
+                            horizon_core::nbt::Tag::Int(2),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]));
         guest.placed = true;
         guest.won_game = true;
         guest.loaded = true;
@@ -3363,6 +3377,14 @@ pub(super) mod credits_respawn_tests {
             "PlayerList.respawn's new player keeps no item cooldown"
         );
         let guest = &host.hub.guests[0];
+        assert!(
+            guest
+                .saved
+                .as_ref()
+                .unwrap()
+                .get("raid_omen_position")
+                .is_none()
+        );
         assert_eq!(guest.load_timeout, 60);
         assert!(guest.loading);
         assert!(!guest.client_loaded());

@@ -89,6 +89,30 @@ stack, and, for the hotbar and other icons that arrive with `slot = -1`, per `at
 `draw.game_time_delta_ticks()` for the frame time. `item_stack` called from this hook draws the item model only, so the
 bar and count are not drawn twice. NeoForge has no counterpart.
 
+## Changing or hiding an item's count
+
+`item_count_text` is asked just before the count in an item's corner is drawn, wherever the shared decorations path
+draws one. `event.text` arrives as the game would draw it (`"64"`, or a caller's own text: a quick craft drag's yellow
+capped count, or a mod's `gui_draw_item_with` text) and `event.color` as white (`0xFFFFFFFF`, ARGB). Write a shorter
+text, clear it to hide the count, or change the colour; the text stays right-aligned to the slot's corner. A caller's
+own text is yours to keep or change, so leave text you don't recognise as it is. A stack of one shows no count and is
+not asked about, unless its caller gives text of its own. The hook runs each frame a count is drawn, so keep it cheap.
+
+```rust,ignore
+fn item_count_text(&self, _: &dyn ClientHost, event: &mut ItemCountTextEvent<'_>) {
+    let count = event.stack.count();
+    if count >= 1000 {
+        *event.text = format!("{:.1}k", count as f32 / 1000.0);
+    }
+}
+```
+
+## Slot highlight
+
+`slot_highlight_draw(menu, slot, bounds, front, draw, canceled)` runs for the hovered slot of a container screen,
+once for the part behind the item and once for the part over it. Draw your own with `draw` and return
+`Flow::Cancel` to hide vanilla's sprite for that part.
+
 ## Replace the ping bars in the player list
 
 Use the client hooks `tab_list_latency_width` and `tab_list_latency_draw` together. The first runs
@@ -224,6 +248,41 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
 - **Non-finite corners.** If any corner in a call is NaN or infinite (before or after the active pose or
   translation), the whole call is refused and draws nothing.
 - **Wire layout.** `GuiDraw` gained the `Triangles` variant: rebuild wasm mods against the new SDK.
+
+## Rotated and cropped sprites
+
+`DrawContext::sprite_quad(name, corners, uv, tint)` draws a sprite or a live dynamic texture as one
+textured quad. `corners` are its four corners in GUI pixels in order round it, and `uv` gives each
+corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left and `[1.0, 1.0]`
+its bottom right. For a GUI sprite every UV must stay in `0.0..=1.0`; a live dynamic texture
+samples UVs with its own sampler (repeat by default). A rotated map tile, a tilted inventory
+preview or a skewed panel is one call.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let centre = [40.0, 40.0];
+    let (sin, cos) = 45.0f32.to_radians().sin_cos();
+    let corners = [[-16.0, -16.0], [16.0, -16.0], [16.0, 16.0], [-16.0, 16.0]]
+        .map(|[x, y]| [centre[0] + x * cos - y * sin, centre[1] + x * sin + y * cos]);
+    event.batch.sprite_quad(
+        "mymod:map_tile",
+        corners,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        None,
+    );
+}
+```
+
+- **Sprites and textures.** The names are those `sprite` takes: GUI sprites, registered atlas sprites
+  and live dynamic textures. A live dynamic texture binds its own texture, so rotating cached tiles
+  needs no pixel copy.
+- **Pose and clip.** The quad follows the current translation / pose and the hook call's clip
+  (`push_clip`) as `triangles` does.
+- **Tint.** `tint` is straight-alpha ARGB (`0xAARRGGBB`) that multiplies every texel; `None` leaves
+  the colours unchanged.
+- **Refusals.** An unknown or freed sprite, a GUI sprite UV outside `0.0..=1.0`, or a corner, UV
+  or translation that is NaN or infinite (before or after translation), returns `false` and
+  draws nothing.
 
 ## Branded loading overlay (native client)
 
@@ -412,3 +471,36 @@ the timer. Fade times default to 10, 70 and 20 ticks; a negative value in
 `set_title_times` keeps the current time for that part, and
 `set_title_times(10, 70, 20)` restores the defaults. Read what is showing with
 `client_titles()`.
+
+## Replacing text in the Tab list, sidebar and text displays
+
+`drawn_text(kind, text)` is asked for each text just before it is drawn: Tab list names, `list` objective numbers,
+header and footer; the sidebar's title, lines and the number or text beside them; and text display entities. `kind` is
+a `DrawnTextKind`; match it with a `_` arm, more may be added. `text` is a component tree (a name is often a team
+prefix, the name and a suffix), so look in `children` too, and in a translation's `arguments`. A call does not mean the
+text ends up on screen: a spectator's Tab score, or a text display culled at its glyphs, can still be asked about.
+
+```rust
+fn drawn_text(&self, _: &dyn ClientHost, event: &mut DrawnTextEvent<'_>) {
+    fn hide(text: &mut mod_api::Text) {
+        use mod_api::text::TextContent;
+        match &mut text.content {
+            TextContent::Literal(s) => *s = s.replace("Steve", "Alex"),
+            TextContent::Translatable { arguments, .. } => arguments.iter_mut().for_each(hide),
+            _ => {}
+        }
+        text.children.iter_mut().for_each(hide);
+    }
+    hide(event.text);
+}
+```
+
+Column widths, the sidebar's width, a text display's wrapping and its background follow your text. Only the drawing
+changes: `client_tab_list`, `client_sidebar` and `client_display_text` still read what the server sent, and the list
+keeps its order. It is asked every frame, so a changed answer shows at once. Chat, name tags and tooltips have hooks of
+their own (`client_chat_received`, `render_name_tag`).
+
+## Who the Tab list shows
+
+`tab_list_players(entries)` runs while the player list is held up, with every listed player in vanilla's order. Reorder
+`entries` or remove some, and the rows, faces and narration follow. The list still stops at 80 rows.

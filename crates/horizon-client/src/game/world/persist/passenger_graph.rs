@@ -15,8 +15,13 @@ impl Game<'_> {
 }
 
 pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
+    take_riders(tag, "Passengers")
+}
+
+/// What `tag` has under `key`, one of the [`entity_nbt::rider_keys`].
+pub(super) fn take_riders(tag: &mut Tag, key: &str) -> Option<Tag> {
     if let Tag::Compound(c) = tag {
-        c.remove(&"Passengers".into())
+        c.remove(&key.into())
     } else {
         None
     }
@@ -271,8 +276,15 @@ impl Game<'_> {
                 }
                 continue;
             }
+            // Whoever rode one that is in the level already rides `vehicle` itself.
+            if let Some(rest) = self.rest_of_general_tree(&tag) {
+                log::warn!("loading the saved {kind} on a vehicle without those of it that are live");
+                self.load_passengers(vehicle, Tag::List(rest));
+                continue;
+            }
             let is_mob = self.res.mob_types().contains_key(&kind);
-            if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
+            if !is_mob
+                && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
                 self.persist
@@ -370,12 +382,16 @@ impl Game<'_> {
                 _ => None,
             })
             .collect();
+        if riders.is_empty() {
+            return;
+        }
         riders.sort_unstable();
         riders.dedup();
         // The same freeze as `position_riders`, for the saved tree: a mob
         // passenger of a lazy vehicle (or below one) keeps its place until
         // the vehicle ticks again.
         let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
+        let entity_ticking = self.entity_ticking_area();
         let mut depths = std::collections::HashMap::new();
         riders.retain(|id| {
             if lazy.contains(id) {
@@ -390,7 +406,11 @@ impl Game<'_> {
                 // ServerLevel.tickPassenger: only a ticked vehicle's riders
                 // ride-tick, and a retained off-level root never ticks, so
                 // nothing below it is seated again.
-                if self.persist.off_level.contains_key(&parent) || lazy.contains(&parent) {
+                if self.persist.off_level.contains_key(&parent)
+                    || self
+                        .mob_object(parent)
+                        .is_some_and(|mob| self.mob_vehicle_is_lazy(mob, &lazy, &entity_ticking))
+                {
                     return false;
                 }
                 path.push(parent);
@@ -447,7 +467,10 @@ impl Game<'_> {
             with_entity_mut!(self, handle, entity => {
                 if entity.id() == id {
                     entity.set_position(at);
-                    *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    // A riding stand's tick starts from rest and leaves its motion.
+                    if !matches!(target, Target::Stand(_)) {
+                        *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    }
                 }
             });
         }

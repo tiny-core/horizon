@@ -142,6 +142,7 @@ pub fn main() -> Result<()> {
                             owners: &(),
                             can_harm_player: &(),
                             border: None,
+                            portals: None,
                         };
                         let targets: Vec<_> =
                             members.iter().map(|m| (Who::Mob(m.id), m.bounds)).collect();
@@ -283,12 +284,16 @@ pub fn main() -> Result<()> {
                                         pos.x, pos.y, pos.z, air.0
                                     ));
                                 }
-                                BlockReaction::Light(lit) => {
+                                BlockReaction::Light(lit) | BlockReaction::LightCandle(lit) => {
                                     scene.set(pos.x, pos.y, pos.z, lit)?;
                                     events.push(format!(
                                         "write {},{},{} {} 11",
                                         pos.x, pos.y, pos.z, lit.0
                                     ));
+                                }
+                                // No scenario burns an arrow in powder snow or a cauldron.
+                                BlockReaction::PutOut => {
+                                    events.push(format!("put-out {},{},{}", pos.x, pos.y, pos.z))
                                 }
                             },
                             ArrowEvent::HitBlock { pos, weapon, .. } => events.push(format!(

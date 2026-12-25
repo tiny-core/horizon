@@ -83,7 +83,7 @@ its result is advisory; this job is still the check.
 
 **Platform-specific harnesses.** A harness listed under `linux_only` in `tools/parity_hosts.json` gives
 different results on macOS for a reason that is not a Horizon bug (the reason is printed). `parity.py` skips it on
-other platforms unless it is named on the command line. Today it holds only `save_roundtrip` (it needs `vscreen`):
+other platforms unless it is named on the command line. It is empty today:
 `options`, `chunk_generation`, `world_border_render` and `mob_ai`, which once differed on macOS through the
 platform's libm, pass on the Mac mini since `horizon_core::jmath` computes what HotSpot computes (checked
 2026-10-14).
@@ -356,14 +356,14 @@ and `pack` on their real hosts. A local source check does not substitute for the
 
 ### Tests outside the checks
 
-There is no daily run: `daily.yml` and the workflows it called (`ignored-tests.yml`, `wasm-mods.yml`,
+`daily.yml` and the workflows it called (`ignored-tests.yml`, `wasm-mods.yml`,
 `fn-replace-check.yml`, `native-dylib-probe.yml`, `launcher-windows-check.yml`), and `hot-paths.yml`,
 `paper-parity.yml` and `wasm-coverage.yml`, are gone from main. The workflows that run Rust tests now:
 
 | Workflow (job) | When | What it tests |
 |---|---|---|
 | `ci.yml` (`verify (Rust tests)`) | A pull request that `tools/ci/rust_changes.py` selects (any change except `docs/`, Markdown, and Python under `tools/` and `tests/`; `rust_changes.py` and `release_train.py` themselves count); every merge-queue entry, manual dispatch and push to main (a push only builds when a merge-queue run already passed on its commit) | On Linux: the workspace's unit, binary, integration and doc tests, and the `#[ignore]`d `mod_content::tests::` (they pass at once without the vanilla data, which no GitHub runner holds) |
-| `ci.yml` (`verify (launcher)`) | A pull request or push to main that `rust_changes.py --launcher` selects, or whose earlier commit can't be read; every manual dispatch. Never in the merge queue (the job's condition), and a push to main only builds when a merge-queue run already passed on its commit | On Linux: the launcher's library and binary tests |
+| `ci.yml` (`verify (launcher)`) | A pull request, merge-queue entry or push to main that `rust_changes.py --launcher` selects, or whose earlier commit can't be read; every manual dispatch. The merge queue leaves out its formatting and Clippy, and a push to main only builds when a merge-queue run already passed on its commit | On Linux: the launcher's library and binary tests |
 | `ci.yml` (`verify (mod API)`) | A pull request that `rust_changes.py` selects for the mod API (see `needs_mod_api`: crate manifests count, for example); every merge-queue entry, manual dispatch and push to main | On Linux, pull requests only: the generated mod API against the base (`tools/check_mod_api_unchanged.py`) and the surface report |
 | `ci.yml` (`Windows ARM64 game and launcher`) | Manual dispatch with `-f arm64=true` only | The launcher's library tests and the `#[ignore]`d `rust_toolchain::tests::managed_arm64_toolchain_builds_the_game` |
 | `ci.yml` (`Windows x64 game and launcher tests`) | Manual dispatch with `-f windows=true` only, a [try run](ci-runners.md#try-runs) | On Windows x64: the launcher's tests; the game's release build, uploaded for 3 days |
@@ -374,6 +374,7 @@ There is no daily run: `daily.yml` and the workflows it called (`ignored-tests.y
 | `telemetry-server.yml` | Pull requests and pushes to main that change `crates/horizon-telemetry/`, `crates/horizon-telemetry-server/` or the workflow itself | On Linux: `horizon-telemetry-server`'s tests |
 | `parity.yml`, from `ci.yml` (`parity`) and `run-parity.yml` | A pull request from this repository that changes a harness, an oracle, a probe or the runner (automatic only with `SELF_HOSTED_PARITY=true`), or carries the `run-parity` or `frame-identity` label; the `run-parity` label being added | On a registered self-hosted `horizon-game` runner: the harnesses the change can affect (`tools/parity.py --changed`); no current repository runner advertises this label |
 | `parity-main.yml` | Every night (01:17 UTC); manual dispatch on `main` | On z2-mini's self-hosted Linux `horizon-parity-main` runner: the harnesses the merges since its last green run can affect |
+| `daily-tests.yml` | Every night (02:37 UTC) when `main` moved; manual dispatch on `main` | On GitHub's free Linux runners with the vanilla data: `horizon-client`'s tests marked `daily`, each in its own process. No other package's daily tests. Red tests are listed in the issue "Daily tests" and block nothing (docs/ci-runners.md, "The daily tests") |
 | `nightly.yml` (`audit`) | Manual dispatch only (no schedule since the Mac mini left in 2026-12) | On a self-hosted macOS `horizon-game` runner, which no machine provides now: every harness (`tools/parity.py --all`) |
 
 An `#[ignore]`d test also runs when something else starts it:
@@ -385,7 +386,7 @@ An `#[ignore]`d test also runs when something else starts it:
   Run these through their harness (`python3 tools/parity.py bed_poi`), not with `-- --ignored`: without the
   oracle's file the test panics.
 
-Run by no workflow: the other `#[ignore]`d tests (many are marked `daily`), the launcher's tests on Windows between
+Run by no workflow: the other `#[ignore]`d tests (among them the other packages' `daily` ones), the launcher's tests on Windows between
 the runs above (a try run with `-f windows=true` runs them on a branch), and `horizon-mod-package`'s tests on Windows
 with its `runtime-process` feature. Run them by hand when a change reaches them:
 

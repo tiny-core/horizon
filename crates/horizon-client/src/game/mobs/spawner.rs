@@ -54,6 +54,13 @@ pub(super) struct SpawnerState {
     displays: HashMap<Pos, (Compound, Mob)>,
 }
 
+impl SpawnerState {
+    /// Gives back the room the shown mobs' table kept from a larger view.
+    pub(in crate::game) fn shrink_to_fit(&mut self) {
+        self.displays.shrink_to_fit();
+    }
+}
+
 impl Game<'_> {
     /// The server tick of the spawner at `key`. Its client tick comes after
     /// every block entity's (`client_tick_spawners`).
@@ -413,10 +420,7 @@ impl Game<'_> {
             if !game.saved_vehicle_accepts(tag) {
                 return false;
             }
-            let Some(Tag::List(list)) = tag.get("Passengers") else {
-                return false;
-            };
-            list.iter()
+            horizon_client::entity_nbt::riders(tag)
                 .filter(|p| game.passenger_creatable(p))
                 .any(|p| walk(game, p, repeated))
         }
@@ -897,6 +901,27 @@ mod tests {
         assert_eq!(s.spawn_delay, 37, "{entity}");
     }
 
+    /// The mobs on a mod's entity count as well.
+    #[test]
+    #[ignore = "daily"]
+    fn a_spawner_does_not_spawn_a_tree_with_a_live_uuid() {
+        crate::game::general::save_load_tests::with_types(|game| {
+            spawner_world(game);
+            game.summon_with_nbt("minecraft:pig", [6.5, 64.0, 12.5], "{UUID:[I;4,4,4,9]}")
+                .unwrap();
+            for (rider, carts) in [(9, 0), (8, 1)] {
+                let robot = format!(
+                    "{{id:\"mymod:robot\",UUID:[I;5,5,5,5],Motion:[0d,0d,0d],PayloadVersion:3s,\
+                     Payload:[B;],HorizonMobPassengers:[{{id:\"minecraft:pig\",UUID:[I;4,4,4,{rider}]}}]}}"
+                );
+                let cart = format!("{{id:\"minecraft:minecart\",Passengers:[{robot}]}}");
+                spawn_block(game, &cart, 1, 1);
+                assert_eq!(game.carts.len(), carts, "a pig with the UUID {rider}");
+                assert_eq!(game.mobs.len(), 1 + carts);
+            }
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn boat_caps_share_woods_but_not_rafts_or_chest_boats() {
@@ -1130,6 +1155,14 @@ mod tests {
             s
         };
 
+        // The client's tick of the spawner at `key`, watched from beside it: a particle further from
+        // the camera than 32 blocks is not made, and one made joins the live ones with the
+        // engine's next tick.
+        let client_tick = |game: &mut Game<'_>, key: Pos| {
+            game.particles.camera = [key.0, key.1, key.2].map(f64::from);
+            game.client_tick_spawners(&[key]);
+            game.tick_particles();
+        };
         let setup = |game: &mut Game<'_>| {
             game.options.dedicated = Some(Vec::new());
             for (cx, cz) in [(0, 0), (0, 6)] {
@@ -1163,7 +1196,7 @@ mod tests {
             assert_eq!(state(game, far_key).0, 1, "far spawner stays idle");
 
             let particles_before = game.particles.len();
-            game.client_tick_spawners(&[far_key]);
+            client_tick(game, far_key);
             assert_eq!(state(game, far_key).2, 0.0, "far spawner does not spin");
             assert_eq!(
                 game.particles.len(),
@@ -1171,7 +1204,7 @@ mod tests {
                 "far spawner emits no particles"
             );
 
-            game.client_tick_spawners(&[near_key]);
+            client_tick(game, near_key);
             assert!(state(game, near_key).2 > 0.0, "near spawner spins");
             assert!(
                 game.particles.len() > particles_before,
@@ -1270,8 +1303,9 @@ mod tests {
                 );
 
                 // Client tick: near spawner stays still with no particles; far spawner spins and emits.
+                game.particles.clear();
                 let near_particles_before = game.particles.len();
-                game.client_tick_spawners(&[near_key]);
+                client_tick(game, near_key);
                 assert_eq!(
                     state(game, near_key).2,
                     0.0,
@@ -1284,7 +1318,7 @@ mod tests {
                 );
 
                 let far_particles_before = game.particles.len();
-                game.client_tick_spawners(&[far_key]);
+                client_tick(game, far_key);
                 assert!(
                     state(game, far_key).2 > 0.0,
                     "mod-activated far spawner spins on client"

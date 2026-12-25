@@ -499,15 +499,16 @@ impl Game<'_> {
     /// `LivingEntity.canBreatheUnderwater`: the world's
     /// `#can_breathe_under_water` tag, a data pack's changes included — a
     /// fish, an axolotl, a construct by default; a player is in it only when a
-    /// pack adds `minecraft:player`. The tag read only, not the whole drown
+    /// pack adds `minecraft:player`. A baby happy ghast and a sulfur cube with
+    /// a block in its body breathe under water too. Not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor
     /// stand or the dragon.
     pub(super) fn living_can_breathe_underwater(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
-            Target::Mob(id) => Some(horizon_client::mobs::ai::type_breathes_under_water(
-                &self.mobs.iter().find(|m| m.id == id && !m.removed)?.kind,
+            Target::Mob(id) => Some(horizon_client::mobs::ai::can_breathe_under_water(
+                self.mobs.iter().find(|m| m.id == id && !m.removed)?,
                 self.entity_type_tags(),
             )),
             Target::Player | Target::Guest(_) => Some(self.player_breathes_under_water()),
@@ -577,10 +578,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .map(|a| a.health),
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .map(|d| d.health),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| d.health),
             _ => None,
         }
     }
@@ -844,7 +842,10 @@ impl Game<'_> {
                     .set(slot as usize, updated);
             }
             Target::Dragon(id) => {
-                self.dragon.get_mut(id)?.equipment.set(slot as usize, updated);
+                self.dragon
+                    .get_mut(id)?
+                    .equipment
+                    .set(slot as usize, updated);
             }
             _ => return None,
         }
@@ -2971,19 +2972,19 @@ mod tests {
         use horizon_client::motion::PlayerMotion;
         use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
-            // Two zombies an arm's length apart, and one a stride away.
-            let zombie = game
+            // Two piglins an arm's length apart, and one a stride away.
+            let piglin = game
                 .res
                 .mob_types()
-                .get("minecraft:zombie")
+                .get("minecraft:piglin")
                 .unwrap()
                 .clone();
             game.mobs
-                .push(Mob::new(30, zombie.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(30, piglin.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(31, zombie.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(31, piglin.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(32, zombie, Vec3::new(5.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(32, piglin, Vec3::new(5.5, 64.0, 0.5), 0.0));
             let near = game.living(game.entity(30).unwrap()).unwrap();
             let beside = game.entity(31).unwrap();
             let far = game.entity(32).unwrap();
@@ -3024,7 +3025,7 @@ mod tests {
 
             // The melee goal's own reach: beside it, yes; a stride away, no.
             // The freeze tick's decision, and a freeze-immune wearable on it.
-            // The air tick's gate: a zombie drowns.
+            // The air tick's gate: a piglin drowns.
             {
                 let host: &dyn Host = game;
                 assert_eq!(near.in_melee_range(host, beside), Some(true));

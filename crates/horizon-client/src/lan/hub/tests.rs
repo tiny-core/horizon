@@ -17,10 +17,12 @@ mod gravity_floating_tests;
 mod ground_claim_tests;
 mod heard_packet_tests;
 mod impulse_grace_tests;
+mod insta_mine_drain_tests;
 mod joined_tests;
 mod lag_credit_tests;
 mod latency_tick_tests;
 mod leave_line_tests;
+mod live_distance_tests;
 mod live_player_limit_tests;
 mod main_hand_tests;
 mod may_fly_float_tests;
@@ -33,6 +35,7 @@ mod pending_move_tests;
 mod player_override_respawn_tests;
 mod pong_tests;
 mod provenance_tests;
+mod region_player_tests;
 mod shadow_score_tests;
 mod skin_outer_layer_tests;
 mod sound_tests;
@@ -723,6 +726,45 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     assert!(drain(&rx).0.is_empty());
 }
 
+#[test]
+fn refused_creative_edit_sends_the_authoritative_inventory() {
+    use horizon_protocol::{
+        buf::Reader,
+        item::{Component, Stack, component},
+        registry::Ids,
+    };
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:item".into(),
+        Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+    );
+    sync.builtin.registries.insert(
+        "minecraft:data_component_type".into(),
+        Ids::from_names(component::NAMES.iter().map(|n| n.to_string()).collect()),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    hub.guests.update(0, |g| {
+        g.game_mode = crate::lan::guest::CREATIVE;
+        g.set_menu_slot(36, Some(crate::items::ItemStack::new("minecraft:stone", 4)));
+    });
+    let mut edit = Stack::new(1, 1);
+    edit.added
+        .push((component::ENCHANTABLE, Component::Raw(vec![0])));
+    assert!(hub.stack_from_network(0, &edit).is_none());
+    let crate::lan::Out::Packet(body) = rx.try_recv().unwrap() else {
+        panic!("expected inventory correction")
+    };
+    let mut r = Reader::new(&body);
+    let play::Clientbound::ContainerSetContent(packet) =
+        play::Clientbound::decode(r.varint().unwrap(), r.rest()).unwrap()
+    else {
+        panic!("expected server slots")
+    };
+    assert_eq!(packet.container, 0);
+    assert_eq!(packet.items[36], Some(Stack::new(1, 4)));
+    assert_eq!(hub.guests[0].menu_slot(36).unwrap().count, 4);
+}
+
 /// A hub with one placed guest, the speed effect registered, and what the
 /// guest is sent.
 pub(in crate::lan) fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
@@ -749,9 +791,9 @@ fn spawn_info_carries_the_previous_game_mode() {
 fn modprofile_guest_tree_survives_refresh_with_permissions() {
     for level in 0..=4 {
         let mut sync = SyncData::empty();
-        sync.commands = Some(crate::lan::commands::CommandTree {
-            root: serde_json::json!({"type":"root","children":{}}),
-        });
+        sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+            serde_json::json!({"type":"root","children":{}}),
+        ));
         let (mut hub, rx) = hub_with_sync(sync);
         hub.guests.update(0, |guest| guest.permission = level);
         for refresh in [false, true] {
@@ -809,9 +851,9 @@ fn modprofile_guest_tree_survives_refresh_with_permissions() {
 #[test]
 fn registered_bool_rule_reaches_guest_commands() {
     let mut sync = SyncData::empty();
-    sync.commands = Some(crate::lan::commands::CommandTree {
-        root: serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}),
-    });
+    sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+        serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}),
+    ));
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
         horizon_protocol::registry::Ids::from_names(
@@ -869,12 +911,12 @@ fn registered_bool_rule_reaches_guest_commands() {
 #[test]
 fn guest_rule_tree_comes_from_session_registry() {
     let mut sync = SyncData::empty();
-    sync.commands = Some(crate::lan::commands::CommandTree {
-        root: serde_json::json!({"type":"root", "children": {
+    sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+        serde_json::json!({"type":"root", "children": {
             "gamerule": {"type":"literal", "permissions":{"permission":{"level":"gamemasters"}},
                 "children":{"stale_rule":{"type":"literal"}}}
         }}),
-    });
+    ));
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
         horizon_protocol::registry::Ids::from_names(
@@ -1640,6 +1682,43 @@ fn a_level_nobody_watches_keeps_no_fresh_entity_backlog() {
         assert!(held <= 1, "tick {tick}: {held} copies of the arrow kept");
         let _ = hub.tick_level(&mut ctx);
     }
+}
+
+/// A crowd goes and its viewer leaves before the tracker's wait for its room is over: the
+/// level runs no tracker tick from then on, and the room still goes.
+#[test]
+fn a_level_nobody_watches_gives_back_a_crowds_room() {
+    use crate::lan::entity::{KEPT_ROOM, ROOM_WAIT};
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let crowd: Vec<EntityState> = (0..KEPT_ROOM as i32 + 100)
+        .map(|n| EntityState {
+            id: 50 + n,
+            uuid: 50 + n as u128,
+            kind: "minecraft:arrow".into(),
+            position: [0.5, 64.0, 0.5],
+            ..EntityState::default()
+        })
+        .collect();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 50 + crowd.len() as u32;
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
+    ctx.entities = &crowd;
+    let _ = hub.tick_level(&mut ctx);
+    ctx.entities = &crowd[..1];
+    let _ = hub.tick_level(&mut ctx);
+    let room = |hub: &Hub| hub.entities["minecraft:overworld"].room();
+    assert!(room(&hub) > KEPT_ROOM);
+
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    ctx.entities = &[];
+    for _ in 0..ROOM_WAIT {
+        let _ = hub.tick_level(&mut ctx);
+    }
+    assert!(room(&hub) < 10, "{} slots kept", room(&hub));
+    assert!(hub.tracks(50), "the entity still there stays tracked");
 }
 
 /// The blocks the guest was sent as `ClientboundBlockUpdatePacket`s, in order, with the
@@ -4304,6 +4383,45 @@ fn only_a_horizon_client_is_sent_more_than_64_chunks_a_tick() {
     }
 }
 
+/// Once loaded, the single-player game's own client is sent 128 columns a tick; a socket guest that asks
+/// for the same stays at vanilla's 64.
+#[test]
+fn the_memory_connection_is_sent_128_chunks_a_tick() {
+    let mut world = floor_at(0);
+    for (address, expected) in [
+        (crate::lan::conn::MEMORY_ADDRESS, 128),
+        ("127.0.0.1:25565".parse().unwrap(), 64),
+    ] {
+        let (mut hub, _rx) = hub_with_a_guest();
+        hub.ticks = 3;
+        hub.guests.update(0, |g| {
+            g.address = address;
+            g.loaded = true;
+        });
+        // The rate a socket guest is allowed doubles from 9 with each answer.
+        for _ in 0..4 {
+            hub.guests.update(0, |g| g.unacknowledged = 1);
+            tick_packet(
+                &mut hub,
+                &mut world,
+                S::ChunkBatchReceived(play::ChunkBatchReceived {
+                    chunks_per_tick: 300.0,
+                }),
+            );
+        }
+        for i in 0..200 {
+            let (x, z) = (i % 20, i / 20);
+            let mut chunk = crate::chunk::Chunk::empty(x, z);
+            chunk.lit = true;
+            world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+            hub.guests.update(0, |g| g.chunk_queue.push((x, z)));
+        }
+        hub.guests.update(0, |g| g.batch_quota = 0.0);
+        let batch = hub.next_batch(0, &world, None).expect("a batch is due");
+        assert_eq!(batch.near.len(), expected, "{address}");
+    }
+}
+
 /// A single-player memory connection sends every ready view column before
 /// `PlayerLoaded`. After that, on a respawn, and for a socket guest, the
 /// batch is `chunks_per_tick` again (64). An unlit column stays out, and
@@ -5505,13 +5623,13 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
         hub.guests.update(0, |g| {
             g.riptide_charge = Some(Charge {
                 since: 0,
-                level: 3,
+                strength: 3.0,
                 off_hand: false,
                 wet: true,
             });
             g.riptide_launch = Some(Told {
                 at: 0,
-                level: 3,
+                strength: 3.0,
                 lift: false,
                 from: g.position,
                 look: None,
@@ -5528,12 +5646,12 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
             let mut replay = None;
             let _ = turn(&mut record, &mut replay, &server, at(from), run);
             // The push's tick, where the launch takes it.
-            let push = Launch::new(3, 0.0, -80.0, false).push();
+            let push = Launch::new(3.0, 0.0, -80.0, false).push();
             let pushed = [from[0] + push[0], from[1] + push[1], from[2] + push[2]];
             record.released();
             record.moved(Some(pushed), Some((0.0, -80.0)), 0);
             record.tick_end(0, false);
-            record.launched(3, false);
+            record.launched(3.0, false);
             if played {
                 let _ = turn(&mut record, &mut replay, &server, at(from), run);
             }

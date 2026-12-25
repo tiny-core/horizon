@@ -53,7 +53,7 @@ and compares their outputs.
 - **Read the vanilla code before writing Horizon's.** `tools/rea_vanilla.py` queries the pinned game bytecode:
   `python3 tools/rea_vanilla.py method net.minecraft.world.level.block.DispenserBlock dispenseFrom`.
   Say in your pull request which vanilla classes and methods you followed.
-- **One version: 26.3.** Parity work targets 26.3 until its parity is good, redstone first. Don't open pull requests
+- **One version: 26.4.1.** Parity work targets 26.4.1 until its parity is good, redstone first. Don't open pull requests
   that move Horizon to a newer Minecraft version for now; to join servers on a newer version, put a Via proxy
   (ViaVersion, ViaProxy) in front of them.
 - **Ports of vanilla behaviour come with a harness**, new or extended, so the next change can't silently break
@@ -170,6 +170,8 @@ it (edited on every push, never repeated): talk to its author in the thread befo
   pr_ready counts it the same way and warns when a pull request is over.
 - **Small fixes of one kind are one change.** The same defect in several tools, or several small fixes to one tool
   or harness, go in one pull request that lists each issue it fixes (`Fixes #1, Fixes #2`).
+  Cleanups that change no behaviour go in one pull request per area, with one issue for all of them; skip those that
+  only change how the code is spelled.
 - **Fill in the template**: what and why, the vanilla reference, the pr_ready block, screenshots for anything you
   can see.
 - **Prove an in-game change before you open the pull request.** If players would see or feel the change in the

@@ -230,7 +230,7 @@ mod format {
     /// `HorizonMobPassengers`: mob entities riding this general entity, as their
     /// own save tags. Mobs save as compounds, not general records, so a mixed
     /// rider tree stores them beside Passengers under their root's tag.
-    pub const MOB_PASSENGERS: &str = "HorizonMobPassengers";
+    pub const MOB_PASSENGERS: &str = horizon_client::entity_nbt::MOB_PASSENGERS;
     /// `Fire`: remaining fire ticks, a short.
     pub const FIRE: &str = "Fire";
     /// `Silent`: whether the entity is silent, a byte.
@@ -608,6 +608,12 @@ impl GeneralTypeCatalog {
     pub fn pickable(&self, slot: usize) -> bool {
         self.entries[slot].pickable
     }
+
+    /// Whether instances of this type opt into solid entity collision
+    /// (`Entity.canBeCollidedWith`), off by default.
+    pub fn collidable(&self, slot: usize) -> bool {
+        self.entries[slot].collidable
+    }
 }
 
 #[cfg(test)]
@@ -754,6 +760,12 @@ impl GeneralRow {
     pub fn is_pickable(&self) -> bool {
         self.pickable_override
             .unwrap_or_else(|| general_type_catalog().pickable(self.type_slot))
+    }
+
+    /// Whether this row blocks moving entities (`Entity.canBeCollidedWith`):
+    /// the type's declared collidability (off by default).
+    pub fn is_collidable(&self) -> bool {
+        general_type_catalog().collidable(self.type_slot)
     }
 
     /// World-space render culling box at interpolated position `at`, widened by any per-instance override.
@@ -1228,7 +1240,7 @@ impl Game<'_> {
     pub(in crate::game) fn load_general_tree(
         &mut self,
         tag: Tag,
-        transferred: Option<TransferredEntityState>,
+        transferred: &mut Option<TransferredEntityState>,
     ) -> Result<(), Tag> {
         let record = match record_from_compound(&tag) {
             Ok(record) => record,
@@ -1262,7 +1274,7 @@ impl Game<'_> {
             );
             return Ok(());
         }
-        self.insert_general_record(record, &tag, None, transferred);
+        self.insert_general_record(record, &tag, None, transferred.take());
         Ok(())
     }
 
@@ -1521,7 +1533,7 @@ impl Entity for GeneralRow {
         if general_type_catalog().slot(kind).is_none() {
             return Err(tag);
         }
-        game.load_general_tree(tag, transferred.take())
+        game.load_general_tree(tag, transferred)
     }
 }
 
@@ -1756,6 +1768,7 @@ mod tests {
             required_features: Vec::new(),
             push_reaction: mod_api::PushReaction::PushPull,
             pickable: false,
+            collidable: false,
         }
     }
 

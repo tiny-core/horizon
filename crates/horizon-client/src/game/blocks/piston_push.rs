@@ -17,6 +17,7 @@ use super::{
     minecarts::CartHit,
     move_gate::MoveWho,
 };
+use horizon_client::block_entity_anim::Shulker;
 use horizon_client::collisions::{
     EntityCollisions, SceneCollisions, no_collision_empty, with_piston_noclip,
 };
@@ -1334,7 +1335,7 @@ impl Game<'_> {
                 Some((
                     i,
                     t.position,
-                    t.powder_snow_subject(),
+                    t.powder_snow_subject(&self.loop_context),
                     t.collision_context(),
                 ))
             }
@@ -1361,6 +1362,7 @@ impl Game<'_> {
             .unwrap_or(Vec3::ZERO)
         });
 
+        let tnt_from = tnt.map(|(i, from, ..)| (i, from));
         // shortcut: unoccupied server mobs only, expand when controller/passenger authority is bound.
         let mob = if let MoveWho::Entity(EntityHandle::Mob(i)) = target
             && self.is_unoccupied_server_mob(i)
@@ -1399,7 +1401,7 @@ impl Game<'_> {
         } else if after_move {
             self.restitute_piston(target, limited, resolved);
         }
-        if let Some((i, from, ..)) = tnt {
+        if let Some((i, from)) = tnt_from {
             self.finish_tnt_piston_move(i, from, resolved);
         }
         if let MoveWho::Entity(EntityHandle::Falling(i)) = target {
@@ -1643,7 +1645,9 @@ impl Game<'_> {
                     world: &self.world,
                     binding: self.collision,
                     subject: match handle {
-                        EntityHandle::Tnt(i) => Some(self.tnts[i].powder_snow_subject()),
+                        EntityHandle::Tnt(i) => {
+                            Some(self.tnts[i].powder_snow_subject(&self.loop_context))
+                        }
                         _ => None,
                     },
                 };
@@ -1794,6 +1798,27 @@ fn shulker_lid(facing: u8, lid: [f64; 6]) -> (Vec3, Aabb) {
             Vec3::new(lid[3], lid[4], lid[5]),
         ),
     )
+}
+
+/// The lid of the box at `pos` moved from `before` to `after` in this tick: a guest's client moves
+/// its own, and pushes itself by it, once it hears of it.
+pub(in crate::game) fn note_lid(
+    hub: &mut horizon_client::lan::hub::Hub,
+    pos: [i32; 3],
+    facing: u8,
+    before: Shulker,
+    after: &Shulker,
+    push: Option<[f64; 6]>,
+) {
+    use horizon_client::lan::lids::{Push, at_rest};
+    let push = push.map(|lid| {
+        let (step, area) = shulker_lid(facing, lid);
+        Push { area, step }
+    });
+    let way = Direction::ALL[usize::from(facing) % Direction::ALL.len()].normal();
+    let lids = (at_rest(before), after);
+    hub.lids
+        .moved(&hub.config.dimension, (pos, way), lids, push, hub.ticks);
 }
 
 /// `Entity.move(MoverType.PISTON, movement)` for a pushed body: the movement
@@ -3372,7 +3397,7 @@ mod lid_push_tests {
                     },
                     passengers: Vec::new(),
                 };
-                game.load_general_tree(record.to_tag(), None).unwrap();
+                game.load_general_tree(record.to_tag(), &mut None).unwrap();
                 let before = game.resident_entities.general.rows[0].position;
 
                 // Moving piston: ignored because push reaction is IgnoreEntity.

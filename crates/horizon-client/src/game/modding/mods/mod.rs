@@ -131,6 +131,8 @@ pub(super) struct ModsState {
     /// The entries of the mods' datapack registries this world session has published, at the
     /// generation of the load or reload that built them; `None` when no mod declared one.
     pub(super) datapack_registries: Option<Arc<mod_api::DatapackRegistrySet>>,
+    /// `Game::mod_data_root`, asked for once: a mod may read settings many times a frame.
+    pub(super) data_root: std::sync::OnceLock<PathBuf>,
 }
 
 impl ModsState {
@@ -996,6 +998,15 @@ pub(super) fn content_overlay(
         .chain(types.iter().map(|t| ("block entity type", t.id.as_str())))
         .chain(fluids.iter().map(|f| ("fluid", f.id.as_str())));
     for m in packages.iter().map(|s| s.manifest) {
+        if m.side != horizon_mod_package::manifest::Side::Both
+            && mod_api::__private::subscribes_to(&m.id, mod_api::HookId::PowderSnowWalkable)
+        {
+            return Err(format!(
+                "{}: powder_snow_walkable changes predicted movement and requires side = \"both\"",
+                m.id
+            )
+            .into());
+        }
         if let Some(e) = m.server_only_declaration(declared_ids.clone()) {
             return Err(e.into());
         }
@@ -1195,6 +1206,25 @@ pub(super) fn content_root(
         let _step = horizon_client::spans::startup::step("mods.overlay");
         admitted_overlay(root, sources, &jar_store)?
     };
+    let jarless = sources.refused.lock().unwrap().clone();
+    let refused = sources.content_refused.lock().unwrap().clone();
+    horizon_client::save::level_mods::leave_out(
+        (jarless.into_iter().flat_map(|missing| missing.owners))
+            .chain(refused.into_iter().map(|(id, _)| id)),
+    );
+    // A cached file only a parser finds damaged: the cache goes, to be built again.
+    let prepared = overlay.root.prepared().to_path_buf();
+    register_content(root, overlay).map_err(|error| {
+        horizon_client::mod_content::discard_if_named(&prepared, &error.to_string())
+            .map_or(error, Into::into)
+    })
+}
+
+/// [`content_root`]'s registrations from the overlay it built.
+fn register_content(
+    root: &std::path::Path,
+    overlay: ContentOverlay,
+) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
     let world_fluids = horizon_client::mod_content::register_world_fluids(&overlay.mods)?;
     register_block_entity_types(overlay.root.prepared(), &overlay.mods)?;
     if overlay.announce {
@@ -1902,6 +1932,7 @@ impl Game<'_> {
     pub(super) fn install_loop_context(&mut self, context: PreparedLoopContext) {
         self.protect_condition_root();
         self.loop_context = context.game;
+        self.refresh_prediction_epoch();
         self.refresh_recipe_property_context();
         self.setting_overrides.borrow_mut().clear();
         if let Some(audio) = context.audio {
