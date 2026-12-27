@@ -227,8 +227,8 @@ About parity-main:
   `tools/ci/nightly.py`, see below), so a broken merge holds them instead of reaching players. They take the
   newest such commit even when a later run failed: that failure is in merges the green commit doesn't contain, so
   a broken harness holds only what landed after the last green run, never the whole Nightly (before
-  2026-11-03, any later failure held every Nightly until a run passed again: 30 h without one). A forced run
-  (`force=true`) doesn't wait for the harnesses.
+  2026-11-03, any later failure held every Nightly until a run passed again: 30 h without one). Forcing a Nightly
+  (`force=true`) can rebuild an unchanged commit, but the same checks still apply.
 - A harness that keeps failing on main while its issue is open gets a known-failing entry in
   `tools/differences/` ([parity-workflow.md](parity-workflow.md)): it still runs and reports, but no longer
   fails either workflow, so main's last green commit moves on and later merges are checked and bisected on their own.
@@ -425,7 +425,10 @@ commits) since the commit the published Nightly was built on:
   builds a UTC day (the reviewers' `/nightly` builds count): past that the train waits for the next day, except for
   `release-now` and `force=true`.
 - A run takes main's newest commit where `checks` and hosted parity's full run passed (a later failed run doesn't
-  change it).
+  change it). On a live run with an explicit `base`, `pick` checks both results on that commit before pushing the
+  build branch, even with `force`. A run requested while those checks are still pending must be started again once
+  they pass. An existing signed SDK cannot replace expired parity evidence. If the requested SHA no longer has
+  a qualifying run, choose a green commit or omit `base` for automatic selection. SDK publication checks again.
 
 ### Nightly only
 
@@ -482,9 +485,10 @@ exist, verifies Windows PE architectures, checks the `--help` and `--version` en
 GitHub's own runners; none saves a Cargo cache for a Nightly (the Rust cache step skips Blacksmith, which reports as
 self-hosted).
 
-**The smoke test** (`smoke-test.json`, which `publish` checks before it publishes anything) is the `smoke` job's, after
-the builds: the Linux archive draws a new world offscreen for 1500 frames (about 12 s on a GPU; 300 frames end before
-the world has loaded) on hosted `ubuntu-24.04`, on the CPU (Xvfb and Mesa's lavapipe), with resources its own
+**The smoke test** (`smoke-test.json`, which `publish` checks before it publishes anything) starts as soon as the
+Linux glibc build finishes. While other platforms build, the Linux archive draws a new world offscreen for 1500 frames
+(about 12 s on a GPU, as 300 frames end before the world has loaded) on hosted `ubuntu-24.04`, on the CPU
+(Xvfb and Mesa's lavapipe), with resources its own
 `horizon-prepare` makes from the vanilla data (`tools/ci/game_smoke.sh`: frames drawn, chunks generated and meshed, a
 player, no error). The Mac builds no longer draw a world before they ship, as the Mac mini's did: GitHub's Macs have
 no game files of their own, and the data's secret steps run on Linux only. `exporters`, which every leg packages,
@@ -847,6 +851,45 @@ commit's `git archive`, signed with the builds in `SHA256SUMS`; and `nightly.py 
 `nightly-source/<date>-<short>`. That tag is never pruned, unlike the `nightly-<date>` release and the
 `nightly/build-*` branch (7 days each), because native mods pin a Nightly's commit and the launcher downloads that
 commit's source to build them ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)).
+
+### Published native mod compatibility
+
+Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After signing,
+the advisory job uses that snapshot to compare the previous Nightly's SDK with the candidate's Linux x86-64
+client SDK. It takes one snapshot of the launcher-verified registry. For each listed native mod it uses the
+launcher's normal install and dependency selection on the baseline. It copies that installation before
+building, so both builds see the same package version and dependencies. Each installed package must match
+a version and checksum from the starting snapshot. The launcher's installer filters packages by its compiled
+game version, so the report leaves comparisons across Minecraft versions inconclusive. The launcher verifies
+the SDK signatures and runs its usual native build and fit checks. The worker never starts the game. Its
+temporary launcher home contains only the metadata needed to compile.
+
+The Actions job summary names mods that built on the baseline and then reported a compiler error or a fit
+refusal on the candidate. If a required dependency failed, the summary includes the dependency chain.
+When a partial build succeeds after the launcher identifies one mod that failed to compile, the report
+includes the compiler error it recorded for that mod.
+The report separates exact-build packages and baseline failures from inconclusive comparisons, including
+toolchain failures and timeouts. It processes native projects in descending order of registry downloads, with
+ties sorted by mod ID. The coverage count shows how many projects fit in the time budget. A dry run samples
+five projects against the previous published SDK twice, exercising the worker with a real signed SDK.
+Mods that need to compile patches against the game's source also require that source to be pinned in the
+signed releases list. A candidate with no source pin can still be checked for fit, but an attempted patch
+build on it is inconclusive until the source is pinned.
+For a worker-only dry run, dispatch `nightly-mod-compat.yml`. It uses the signed public SDK and can run on a fork.
+Changes to the worker or its workflows run the same smoke test directly on the pull request, without starting
+the Nightly release workflow.
+
+The coordinator installs packages without building them. Every build attempt runs in a fresh non-root
+container on a disposable GitHub-hosted runner. The image contains the launcher and its verified Rust
+toolchain. The SDK mirror and staged packages are mounted read only. Each attempt gets its own writable
+launcher home and compiler caches, including when the smoke test uses the same SDK twice. The worker can
+reach public dependency hosts and has no checkout, GitHub token, release keys or writable host mounts.
+The report is a triage aid because package code can influence logs and results in its own build container.
+Publication waits for the baseline snapshot attempt and the existing release prerequisites. It can proceed
+while the advisory builds run, and the report may arrive after the release. The advisory job has a 100-minute
+timeout including setup once the job starts. The publishing job uses only its existing release inputs.
+The first attempt captures the baseline. Retry the compatibility job to reuse that snapshot. A live comparison
+requires a baseline with a different SDK commit from the candidate.
 
 ### Trusted reviewers
 

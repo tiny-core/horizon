@@ -1829,6 +1829,9 @@ struct Game<'a> {
     /// Swings of uses whose client predicts them (`SwingSource.PREDICTED`):
     /// a server does not send these back to the player who swung.
     predicted_swings: u32,
+    /// How many blocks `BlockItem.place` has set, for whoever ran a use to tell a placement from
+    /// a block the use changed.
+    blocks_placed: u32,
     /// How the main and off hand swing for a click (`swing_arm`): their stacks'
     /// `interact_animation` during a right click, else the default. None during a
     /// guest's attack, whose Punch swings the arm.
@@ -2025,6 +2028,9 @@ struct Game<'a> {
     /// Collidable mod-declared general entities for this tick's mob movement
     /// ([`horizon_client::mobs::MobWorld::solid_entities`]), rebuilt with `leash_boats`.
     solid_general_entities: Vec<(u32, Option<u32>, horizon_core::geometry::Aabb)>,
+    /// The boats and minecarts for this tick's mob cramming
+    /// ([`horizon_client::mobs::MobWorld::vehicles`]), brought up to date with `leash_boats`.
+    vehicle_boxes: horizon_client::mobs::vehicle_boxes::VehicleBoxes,
     boat_models: boats::BoatModels,
     /// EndCrystalModel's baked layer.
     crystal_model: Option<horizon_client::mobs::Part>,
@@ -12589,6 +12595,7 @@ impl<'a> Game<'a> {
             swings_asked: 0,
             host_swings_sent: 0,
             predicted_swings: 0,
+            blocks_placed: 0,
             click_animations: Some(Default::default()),
             heights: Default::default(),
             sway: Default::default(),
@@ -12687,6 +12694,7 @@ impl<'a> Game<'a> {
             leash_boats: Vec::new(),
             stand_targets: Vec::new(),
             solid_general_entities: Vec::new(),
+            vehicle_boxes: Default::default(),
             boat_models: prepared.boat_models,
             crystal_model: prepared.crystal_model,
             cushion_model: prepared.cushion_model,
