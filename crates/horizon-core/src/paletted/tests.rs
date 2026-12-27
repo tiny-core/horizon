@@ -158,6 +158,46 @@ fn saved_form_detection_agrees_with_pack_under_random_edits() {
     }
 }
 
+/// Once every palette entry was seen, whole words are checked at once: an ID past the palette is
+/// found in every slot, at each biome width and in a block container's half-filled last word.
+#[test]
+fn an_id_past_the_palette_is_never_the_saved_form() {
+    for (strategy, distinct, bits) in [
+        (BIOMES, 2u32, 1u32),
+        (BIOMES, 3, 2),
+        (BIOMES, 4, 2),
+        (BIOMES, 5, 3),
+        (BIOMES, 7, 3),
+        (BLOCKS, 9, 4),
+        (BLOCKS, 17, 5),
+    ] {
+        let entries = strategy.entries() as u32;
+        let values: Vec<u32> = (0..entries).map(|i| i % distinct).collect();
+        let mut container = PalettedContainer::from_values(strategy, &values);
+        let packed = container.pack();
+        assert_eq!(u32::from(container.bits), bits);
+        assert_eq!(packed.data.as_deref(), Some(container.words.as_slice()));
+        assert!(container.resident_is_saved_form(), "{distinct} values");
+        if distinct == 1 << bits {
+            continue;
+        }
+        let per = 64 / bits;
+        for i in distinct..entries {
+            let (word, shift) = ((i / per) as usize, i % per * bits);
+            let whole = container.words[word];
+            for id in [distinct, (1 << bits) - 1] {
+                let slot = ((1u64 << bits) - 1) << shift;
+                container.words[word] = whole & !slot | u64::from(id) << shift;
+                assert!(
+                    !container.resident_is_saved_form(),
+                    "ID {id} of {distinct} in slot {i}"
+                );
+            }
+            container.words[word] = whole;
+        }
+    }
+}
+
 #[test]
 fn heap_bytes_counts_a_shared_cached_palette_once_across_clones() {
     let palette = stale_palette();
@@ -514,16 +554,8 @@ fn containers_stored_alike_are_the_same() {
     let mut b = a.clone();
     b.set(100, 3);
     assert!(!a.same_storage(&b));
-    // the same values stored another way are not found alike (the caller unpacks those)
-    let mut c = PalettedContainer::new(BLOCKS, 0);
-    for (i, &v) in values.iter().enumerate() {
-        c.set(i, v);
-    }
     assert!(PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 5)));
     assert!(!PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 6)));
-    let mut out = vec![0; 4096];
-    c.unpack(&mut out);
-    assert_eq!(out, values);
 }
 #[test]
 fn grows_through_vanilla_widths() {

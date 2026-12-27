@@ -1028,6 +1028,9 @@ impl Game<'_> {
                 }) {
                     continue;
                 }
+                if self.entity_flames_hidden(item.id, "minecraft:item") {
+                    continue;
+                }
                 let start = out.len();
                 horizon_client::fire_render::flames(
                     at,
@@ -1490,10 +1493,7 @@ mod tests {
     #[ignore = "daily"]
     fn item_model_property_is_asked_only_while_a_mod_answers() {
         use mod_api::{self, HookId, Hooks, ItemModelPropertyEvent, ModEntry};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Quiet;
         #[mod_api::__subscriptions]

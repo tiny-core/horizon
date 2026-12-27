@@ -6251,7 +6251,7 @@ pub fn write_dat_fenced(
 /// look at whether it may be and its rename. Each file has its own: one that is stuck on the disk
 /// holds up no other.
 fn turn_at(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
-    use std::sync::{Arc, Mutex, Weak};
+    use std::sync::Weak;
     static TURNS: Mutex<std::collections::BTreeMap<PathBuf, Weak<Mutex<()>>>> =
         Mutex::new(std::collections::BTreeMap::new());
     // Never held during a file call.
@@ -6269,7 +6269,6 @@ fn turn_at(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 /// this start of the program. The first write into a folder since then removes what an earlier one
 /// left at such names.
 fn own_staging(path: &Path) -> std::io::Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     static CLEANED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -7134,7 +7133,7 @@ pub(crate) fn floats(values: &[f32]) -> Tag {
 }
 pub(crate) fn read_doubles<const N: usize>(tag: Option<&Tag>) -> Option<[f64; N]> {
     match tag? {
-        Tag::List(l) if l.len() == N => {
+        Tag::List(l) if l.len() >= N => {
             let mut out = [0.0; N];
             for (o, v) in out.iter_mut().zip(l) {
                 *o = float(Some(v))?;

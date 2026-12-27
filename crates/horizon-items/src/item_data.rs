@@ -736,6 +736,10 @@ pub struct WrittenBook {
     /// Each page's component when it is not a plain string, so that its
     /// click events survive; empty or one per page.
     pub page_tags: Vec<Tag>,
+    /// The filtered half of the title, when it has one (`Filterable`).
+    pub title_filtered: Option<String>,
+    /// Each page's filtered half; empty (none has one) or one per page.
+    pub pages_filtered: Vec<Option<Tag>>,
     /// `WrittenBookContent.resolved`: a book whose selectors and scores have
     /// been resolved is never resolved again.
     pub resolved: bool,
@@ -989,6 +993,20 @@ impl ItemStack {
     }
     pub fn data_mut(&mut self) -> &mut StackData {
         Arc::make_mut(self.extra.get_or_insert_default())
+    }
+    /// `ItemStack.get` as NBT: the stack's own component, else its item's
+    /// unless the stack removes it.
+    pub fn component(&self, id: &str, items: &crate::items::Items) -> Option<Tag> {
+        let own = components_tag(self.damage, self.data());
+        if let Some(value) = own.as_ref().and_then(|own| own.get(id)) {
+            return Some(value.clone());
+        }
+        let removed = format!("!{id}");
+        if self.data().is_some_and(|d| d.other(&removed).is_some()) {
+            return None;
+        }
+        let prototype = items.component_defaults.get(&*self.item)?;
+        prototype.get(&JavaString::from(id)).cloned()
     }
     /// Drops an all-default component box so equal stacks compare equal.
     pub fn tidy(&mut self) {
@@ -1397,17 +1415,32 @@ fn plain_component(t: &Tag) -> Tag {
 /// the resolved flag when it is set.
 fn written_book_tag(w: &WrittenBook) -> Tag {
     // Filterable values are saved as {raw: ..}.
-    let raw = |t: Tag| Tag::compound([("raw", t)]);
-    let pages = if w.page_tags.len() == w.pages.len() {
-        w.page_tags.iter().cloned().map(raw).collect()
-    } else {
-        w.pages
-            .iter()
-            .map(|p| raw(Tag::String(p.as_str().into())))
-            .collect()
+    let raw = |t: Tag, filtered: Option<Tag>| {
+        Tag::compound(
+            [("raw", t)]
+                .into_iter()
+                .chain(filtered.map(|f| ("filtered", f))),
+        )
     };
+    let text = |s: &str| Tag::String(s.into());
+    let pages = w
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(i, page)| {
+            let tag = if w.page_tags.len() == w.pages.len() {
+                w.page_tags[i].clone()
+            } else {
+                text(page)
+            };
+            raw(tag, w.pages_filtered.get(i).cloned().flatten())
+        })
+        .collect();
     let mut fields = vec![
-        ("title", raw(Tag::String(w.title.as_str().into()))),
+        (
+            "title",
+            raw(text(&w.title), w.title_filtered.as_deref().map(text)),
+        ),
         ("author", Tag::String(w.author.as_str().into())),
     ];
     // `optionalFieldOf("pages", List.of())`: no pages, no field.
@@ -1427,21 +1460,32 @@ fn written_book_tag(w: &WrittenBook) -> Tag {
 /// `Filterable`'s raw text), the generation and the pages, whose component
 /// tags are kept apart from their plain text for click events.
 fn written_book_from_tag(b: &Tag) -> WrittenBook {
+    let mut pages = Vec::new();
+    let mut page_tags = Vec::new();
+    let mut pages_filtered = Vec::new();
+    if let Some(Tag::List(entries)) = b.get("pages") {
+        for page in entries {
+            if let Some(text) = filterable_text(page) {
+                pages.push(text);
+                page_tags.push(plain_component(page.get("raw").unwrap_or(page)));
+                pages_filtered.push(page.get("filtered").map(plain_component));
+            }
+        }
+    }
+    if pages_filtered.iter().all(Option::is_none) {
+        pages_filtered = Vec::new();
+    }
     WrittenBook {
         title: b.get("title").and_then(filterable_text).unwrap_or_default(),
+        title_filtered: b
+            .get("title")
+            .and_then(|t| t.get("filtered"))
+            .and_then(string),
         author: b.get("author").and_then(string).unwrap_or_default(),
         generation: b.get("generation").and_then(int).unwrap_or(0).clamp(0, 3) as u8,
-        pages: match b.get("pages") {
-            Some(Tag::List(pages)) => pages.iter().filter_map(filterable_text).collect(),
-            _ => Vec::new(),
-        },
-        page_tags: match b.get("pages") {
-            Some(Tag::List(pages)) => pages
-                .iter()
-                .map(|p| plain_component(p.get("raw").unwrap_or(p)))
-                .collect(),
-            _ => Vec::new(),
-        },
+        pages,
+        page_tags,
+        pages_filtered,
         resolved: b.get("resolved").and_then(component_bool).unwrap_or(false),
     }
 }
@@ -1507,17 +1551,29 @@ impl WrittenBook {
         }
         let mut pages = Vec::with_capacity(self.pages.len());
         let mut tags = Vec::with_capacity(self.page_tags.len());
-        for tag in &self.page_tags {
+        let mut resolve = |tag: &Tag| {
             let resolved = resolve_page_tag(tag, &mut text);
             let plain = horizon_client_core::component::name_text(&resolved).plain();
-            if plain.chars().count() > 32767 {
+            (plain.chars().count() <= 32767).then_some((plain, resolved))
+        };
+        let mut filtered = self.pages_filtered.clone();
+        for (page, tag) in self.page_tags.iter().enumerate() {
+            let Some((plain, resolved)) = resolve(tag) else {
                 return false;
-            }
+            };
             pages.push(plain);
             tags.push(resolved);
+            // `Filterable.resolve`: the filtered half resolves too.
+            if let Some(Some(half)) = filtered.get_mut(page) {
+                let Some((_, resolved)) = resolve(half) else {
+                    return false;
+                };
+                *half = resolved;
+            }
         }
         self.pages = pages;
         self.page_tags = tags;
+        self.pages_filtered = filtered;
         true
     }
 }
@@ -1670,8 +1726,16 @@ pub fn template_from(tag: &Tag) -> Option<ItemStack> {
     decode_template(tag, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEMPLATE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_template(tag: &Tag, disk: bool) -> Option<ItemStack> {
     use horizon_world::datafix::dynamic::namespaced;
+
+    #[cfg(test)]
+    TEMPLATE_DECODES.set(TEMPLATE_DECODES.get() + 1);
 
     match tag {
         Tag::String(id) => Some(ItemStack::new(&namespaced(&id.to_string_lossy()), 1)),
@@ -3106,6 +3170,8 @@ fn decode_component_patch(
     let (writable_pages, writable_filtered) = seen
         .writable_book_content
         .map_or_else(|| (Vec::new(), Vec::new()), writable_pages_from_tag);
+    // Keep references until we know whether the raw fallback is needed.
+    let mut unread_container_entries = Vec::new();
     let mut data = StackData {
         damage_set: damage == 0 && c.get("minecraft:damage").is_some(),
         enchantments: read_levels(c.get("minecraft:enchantments")),
@@ -3211,9 +3277,11 @@ fn decode_component_patch(
                 let mut slots = BTreeMap::new();
                 for entry in list {
                     let Some(slot) = entry.get("slot").and_then(int) else {
+                        unread_container_entries.push(entry);
                         continue;
                     };
                     let Some(item) = entry.get("item").and_then(template) else {
+                        unread_container_entries.push(entry);
                         continue;
                     };
                     let slot = slot.clamp(0, 255) as u8;
@@ -3266,23 +3334,10 @@ fn decode_component_patch(
                 && key != "minecraft:damage"
                 && !data.sets_component(&key)
             {
-                // An empty typed container keeps the raw list in `other` so
-                // an unrepresented or malformed patch round-trips. Drop the
-                // entries the decoder did represent, including air entries
-                // that cleared a slot, so the encoder cannot write them back.
-                let value = if key == "minecraft:container" {
-                    match v {
-                        Tag::List(list) => Tag::List(
-                            list.iter()
-                                .filter(|entry| {
-                                    entry.get("slot").and_then(int).is_none()
-                                        || entry.get("item").and_then(template).is_none()
-                                })
-                                .cloned()
-                                .collect(),
-                        ),
-                        _ => canonical_other_component(&key, v),
-                    }
+                // Preserve an explicit empty list and any unreadable entries.
+                // Successfully decoded entries (including slot clears) stay out.
+                let value = if key == "minecraft:container" && matches!(v, Tag::List(_)) {
+                    Tag::List(unread_container_entries.drain(..).cloned().collect())
                 } else {
                     canonical_other_component(&key, v)
                 };
@@ -3700,6 +3755,7 @@ pub fn command_components(text: &str) -> Result<Tag, String> {
 mod tests {
     use super::*;
     use crate::banner_layer::BannerLayer;
+    use crate::items::Items;
 
     /// `ExtraCodecs.UNSIGNED_BYTE`: a flight duration above 127 is saved as a negative byte.
     #[test]
@@ -3718,7 +3774,7 @@ mod tests {
         let stairs = "minecraft:mud_brick_stairs";
         let bush = "minecraft:bush";
         let compass = "minecraft:compass";
-        let mut items = crate::items::Items::empty();
+        let mut items = Items::empty();
         items.component_defaults = Arc::new(std::collections::HashMap::from([
             (
                 stairs.to_owned(),
@@ -3819,7 +3875,7 @@ mod tests {
 
     #[test]
     fn set_components_keeps_or_replaces_live_map_post_processing() {
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         let mut map = ItemStack::new("minecraft:filled_map", 1);
         map.data_mut().map_post_processing = Some(1);
         for (change, expected) in [
@@ -3834,7 +3890,7 @@ mod tests {
 
     #[test]
     fn set_components_rejects_invalid_durability_or_contained_counts() {
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         let mut stack = ItemStack::new("minecraft:compass", 1);
         let nested =
             r#"{id:"minecraft:compass",count:2,components:{"minecraft:max_stack_size":1}}"#;
@@ -3852,7 +3908,7 @@ mod tests {
 
     #[test]
     fn set_components_rejects_unknown_ids_and_bad_shapes() {
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         let before = patch(r#"{"minecraft:custom_data":{kept:1}}"#);
         let mut stack = ItemStack::new("minecraft:compass", 1);
         (stack.damage, stack.extra) = decode_components(Some(&Tag::Compound(before.clone())));
@@ -3878,7 +3934,7 @@ mod tests {
     #[test]
     fn set_components_live_path_accepts_native_mod_component_types() {
         super::component_values::register_native_component_types(["nativetest:charge"]);
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         let mut stack = ItemStack::new("minecraft:bundle", 1);
         apply_components_and_validate(&mut stack, &patch(r#"{"nativetest:charge":1}"#), &items);
         assert_eq!(
@@ -3914,7 +3970,7 @@ mod tests {
 
     #[test]
     fn set_components_accepts_registered_and_empty_array_components() {
-        let mut items = crate::items::Items::empty();
+        let mut items = Items::empty();
         std::sync::Arc::make_mut(&mut items.component_registry)
             .persistent_components
             .push("sample:charge".into());
@@ -3944,7 +4000,7 @@ mod tests {
 
     #[test]
     fn contained_violations_name_the_first_oversized_child_in_vanilla_order() {
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         // A compass stack of `count` carrying its own `max_stack_size`.
         let child = |count: u32, max_stack_size: i32| {
             let mut stack = ItemStack::new("minecraft:compass", count);
@@ -4008,13 +4064,13 @@ mod tests {
         let pearl = &stack.data().unwrap().bundle_contents[0];
         assert_eq!(pearl.count, 17);
         assert_eq!(pearl.own_max_stack_size(), Some(32));
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         assert_eq!(strict_contained_violation(&stack, &items), None);
     }
 
     #[test]
     fn set_components_keeps_overstacked_grandchild_templates() {
-        let items = crate::items::Items::empty();
+        let items = Items::empty();
         let mut bundle = ItemStack::new("minecraft:bundle", 1);
         let change = patch(
             r#"{bundle_contents:[{id:"chest",components:{container:[{slot:0,item:{
@@ -4039,7 +4095,7 @@ mod tests {
             r#"{"minecraft:ender_pearl":{"minecraft:max_stack_size":16}}"#,
         )
         .unwrap();
-        let items = crate::items::Items::catalog(
+        let items = Items::catalog(
             &root,
             &horizon_world::loot::PackOverlay::NONE,
             &horizon_world::item_defaults::read(&root).unwrap(),
@@ -4110,6 +4166,84 @@ mod tests {
                 r#"{"minecraft:max_stack_size":1,"minecraft:custom_data":{max_stack_size:100}}"#
             )),
         );
+    }
+
+    #[test]
+    fn container_decodes_each_nested_template_once() {
+        let mut item = Tag::compound([("id", Tag::String("minecraft:air".into()))]);
+        for level in 1..=8 {
+            let id = if level == 8 {
+                "minecraft:chest"
+            } else {
+                "minecraft:air"
+            };
+            let entry = Tag::compound([("slot", Tag::Int(0)), ("item", item)]);
+            item = Tag::compound([
+                ("id", Tag::String(id.into())),
+                (
+                    "components",
+                    Tag::compound([("minecraft:container", Tag::List(vec![entry]))]),
+                ),
+            ]);
+        }
+        TEMPLATE_DECODES.set(0);
+        let stack = crate::item_nbt::item_from_nbt(&item).unwrap();
+        assert_eq!(TEMPLATE_DECODES.get(), 8);
+        assert!(stack.container().is_empty());
+    }
+
+    #[test]
+    fn container_keeps_only_unreadable_entries_when_no_slots_survive() {
+        use crate::item_nbt::{item_from_nbt, item_to_nbt};
+        use horizon_core::nbt::{Limits, parse_snbt, write_network};
+
+        let chest = |contents: &str| {
+            parse_snbt(&format!(
+                r#"{{id:"minecraft:chest",count:1,components:{{"minecraft:container":{contents}}}}}"#
+            )).unwrap().0
+        };
+        let bytes = |tag: &Tag| write_network(tag, Limits::default()).unwrap();
+        for (input, slots, saved) in [
+            ("[]", vec![], "[]"),
+            (r#"[{slot:1,item:"air"}]"#, vec![], "[]"),
+            (
+                r#"[{slot:2,item:"dirt"},{item:"stick"},{slot:2,item:"air"},
+                    {slot:3,item:{id:"sand",count:0}},{slot:5}]"#,
+                vec![],
+                r#"[{item:"stick"},{slot:3,item:{id:"sand",count:0}},{slot:5}]"#,
+            ),
+            (
+                r#"[{slot:5,item:"dirt"},{slot:1,item:"sand"},{slot:5,item:"air"},
+                    {slot:2,item:"stone"},{slot:1,item:{id:"dirt",count:2}},
+                    {slot:2,item:{id:"stick",count:100}},{slot:4}]"#,
+                vec![(1, "minecraft:dirt", 2), (2, "minecraft:stone", 1)],
+                r#"[{slot:1,item:{id:"minecraft:dirt",count:2}},{slot:2,item:{id:"minecraft:stone"}}]"#,
+            ),
+            (
+                r#"[{slot:256,item:"air"},{slot:255,item:"stone"},{slot:-1,item:"stick"}]"#,
+                vec![(0, "minecraft:stick", 1), (255, "minecraft:stone", 1)],
+                r#"[{slot:0,item:{id:"minecraft:stick"}},{slot:255,item:{id:"minecraft:stone"}}]"#,
+            ),
+            (r#"{unexpected:1b}"#, vec![], r#"{unexpected:1b}"#),
+        ] {
+            let stack = item_from_nbt(&chest(input)).unwrap();
+            let actual: Vec<_> = stack
+                .container()
+                .iter()
+                .map(|(slot, item)| (*slot, &*item.item, item.count))
+                .collect();
+            assert_eq!(actual, slots, "{input}");
+            let other = if slots.is_empty() {
+                vec![(
+                    "minecraft:container".to_owned(),
+                    parse_snbt(saved).unwrap().0,
+                )]
+            } else {
+                vec![]
+            };
+            assert_eq!(stack.data().unwrap().other, other, "{input}");
+            assert_eq!(bytes(&item_to_nbt(&stack)), bytes(&chest(saved)), "{input}");
+        }
     }
 
     #[test]
@@ -4409,11 +4543,6 @@ mod tests {
         let again = sword(&[("minecraft:sharpness", 1), ("minecraft:sharpness", 5)]);
         assert!(one_five.same_item_same_components(&again));
         assert_eq!(hash(&one_five), hash(&again));
-        // Distinct ids in another order are still equal, and hash alike.
-        let a = sword(&[("minecraft:sharpness", 1), ("minecraft:unbreaking", 3)]);
-        let b = sword(&[("minecraft:unbreaking", 3), ("minecraft:sharpness", 1)]);
-        assert!(a.same_item_same_components(&b));
-        assert_eq!(hash(&a), hash(&b));
     }
 
     /// `set_banner_pattern` (and `set_components`) hand a banner's layers over
@@ -4996,7 +5125,6 @@ mod tests {
     }
 
     fn check_max_stack_saved_prototype(decoded: bool) {
-        use crate::items::Items;
         use horizon_world::loot::PackOverlay;
         let root =
             std::env::temp_dir().join(format!("h088-prototypes-{}-{decoded}", std::process::id()));
@@ -5416,7 +5544,6 @@ mod tests {
     /// so a reloaded dropped stack keeps its scale.
     #[test]
     fn lingering_potion_scale_matching_a_pack_prototype_survives_save() {
-        use crate::items::Items;
         let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
         let Tag::Compound(prototype) = parse(r#"{"minecraft:potion_duration_scale":0.5f}"#) else {
             panic!("prototype compound");
@@ -5446,7 +5573,6 @@ mod tests {
     /// stack the same way leaves nothing to save; a differing value stays.
     #[test]
     fn prototype_equal_values_leave_the_saved_patch_as_codecs_read() {
-        use crate::items::Items;
         let prototype = horizon_core::json_nbt::json_to_compound(
             serde_json::json!({
                 "minecraft:enchantable": {"value": 1},

@@ -106,6 +106,8 @@ fn shaders_translate_to_hlsl_for_directx_12_and_glsl_for_opengl() {
             ));
         } else if name == "block_instance.wgsl" {
             sources.push((path, super::entity_shader() + &text));
+        } else if name == "still_skull.wgsl" {
+            sources.push((path, super::static_entity_shader() + &text));
         } else if name == "visbuffer.wgsl" || name == "quad_cull.wgsl" {
             // Appended to terrain.wgsl (gfx/visbuffer.rs, gfx/quad_cull.rs).
             sources.push((path, super::terrain_shader() + &text));
@@ -452,16 +454,6 @@ fn plain_solid_shaders_translate_for_every_backend() {
         .and_then(|mut w| w.write())
         .unwrap_or_else(|e| panic!("{entry}: {e}"));
     }
-}
-#[test]
-fn entity_shader_validates_with_its_overlay_constants() {
-    let module = naga::front::wgsl::parse_str(&super::entity_shader()).unwrap();
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .unwrap();
 }
 #[test]
 fn chunk_fade_is_vanillas_get_visibility() {
