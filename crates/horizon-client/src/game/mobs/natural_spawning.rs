@@ -1854,12 +1854,19 @@ impl<'a> Game<'a> {
         {
             return true;
         }
-        self.level_guests().any(|g| {
-            let [px, py, pz] = g.position;
-            !g.dead
-                && !g.spectator()
-                && (range < 0.0
+        // `level_guests`, with the distance asked first: every spawner asks every tick, and
+        // nearly every guest is too far, which needs no level name compared.
+        self.lan.as_ref().is_some_and(|h| {
+            h.hub.guests.iter().any(|g| {
+                let [px, py, pz] = g.position;
+                (range < 0.0
                     || (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2) < range * range)
+                    && !g.dead
+                    && !g.spectator()
+                    && g.placed_in(&h.hub.config.dimension)
+                    && self.lan_acting != Some(g.conn)
+                    && !self.staff_vanished(g.uuid)
+            })
         })
     }
     /// The players that anchor spawning: everyone in the level, but not the
@@ -2902,6 +2909,56 @@ mod tests {
                 1,
                 "the weather bolt ticks in the same server tick it spawned"
             );
+        });
+    }
+
+    /// A chunk made in place of a saved one that did not read gets no animals of its own: the
+    /// saved ones are stored beside it, and a pack would join them on every visit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_in_chunk_gets_no_generation_animals() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+            let terrain = VanillaTerrain::new(
+                horizon_client::vanillagen::TerrainResources {
+                    dir: &root.join("worldgen"),
+                    data: Some(&game.pack.data_changes),
+                    registry: game.pack.assets.registry,
+                    biomes: &game.res.core.biomes,
+                    item_data: &game.res.core.item_data,
+                },
+                42,
+            )
+            .unwrap();
+            game.end.set_locator(Some(Arc::new(terrain)));
+            let registry = game.pack.assets.registry;
+            let grass = registry.default_state("minecraft:grass_block").unwrap().0;
+            let plains = u32::from(game.res.biomes().id("minecraft:plains"));
+            game.install_live_features();
+            let mut animals = |stand_in: bool| {
+                for key in (0..64).map(|i| (i % 8, i / 8)) {
+                    let mut chunk = Chunk::empty(key.0, key.1);
+                    for (x, z) in (0..256).map(|i| (i % 16, i / 16)) {
+                        chunk.set(x, 63, z, grass);
+                    }
+                    for section in &mut chunk.sections {
+                        let section = Arc::make_mut(section);
+                        section.light = horizon_client::chunk::Light::Uniform(0xf0);
+                        for i in 0..64 {
+                            section.biomes.set(i, plains);
+                        }
+                    }
+                    (chunk.lit, chunk.fresh, chunk.stand_in) = (true, true, stand_in);
+                    game.world.chunks.insert(key, Arc::new(chunk));
+                }
+                let before = game.mobs.len();
+                game.spawn_fresh_chunks();
+                assert!(!game.world.chunks.has_fresh());
+                game.mobs.len() - before
+            };
+            assert_eq!(animals(true), 0);
+            assert_ne!(animals(false), 0);
         });
     }
 

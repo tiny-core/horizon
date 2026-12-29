@@ -1280,6 +1280,25 @@ class TraceTests(unittest.TestCase):
 
 
 class DependencyPathTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX resolves the symlink before ..")
+    def test_resolved_directory_boundaries_use_whole_components(self):
+        from tests.symlinks import symlink_or_skip
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "repo"
+            for name in ("targeted/a.rs", ".local-copy/b.rs", "src/target/c.rs", "src/.local/d.rs",
+                         "target/build.rs", ".local/output.rs", "../repo-copy/outside.rs"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            symlink_or_skip(root / "alias", root / "src/target", target_is_directory=True)
+            trace = {"modules": [], "commands": [], "read": [
+                "targeted/a.rs", ".local-copy/b.rs", "alias/c.rs", "alias/../.local/d.rs",
+                "target/build.rs", ".local/output.rs", "../repo-copy/outside.rs", "src/target", "missing.rs",
+            ]}
+            with mock.patch.multiple(parity, ROOT=root, LOCAL=root / ".local"):
+                self.assertEqual(parity.dependencies(trace),
+                                 ([".local-copy/b.rs", "src/.local/d.rs", "src/target/c.rs", "targeted/a.rs"], []))
+
     def test_checkpoint_uses_link_targets_and_excludes_build_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / "repo"
@@ -1793,6 +1812,62 @@ class OracleReuseTests(unittest.TestCase):
         self.assertEqual(compile_with(JAVA_HOME=str(self.bin)), ("", "environment"))
         self.assertEqual(compile_with(JDK_JAVAC_OPTIONS="-J-Xmx1g"), ("", "passthrough-jvm-options"))
         self.assertEqual(compile_with(PARITY_JAVA_CACHE="0"), ("", "passthrough-off"))
+
+    def test_hosted_oracle_replay_requires_the_effective_compiler_count_and_the_same_inputs(self):
+        # The workflow is ignored by the cache. Make the oracle's result reveal its effective VM options.
+        (self.bin / "java").write_text(
+            f"#!{self.python}\nimport pathlib, sys\n"
+            "if sys.argv[1:] == ['-version']: sys.exit(print('fake java 25'))\n"
+            "print((pathlib.Path(sys.argv[-1]) / 'inputs.txt').read_text(), *[a for a in sys.argv if a.startswith('-XX:')])\n")
+        self.release.write_text('IMPLEMENTOR_VERSION="Temurin-25+1"\n')
+        folder = self.input.parent
+        inputs = folder / "inputs.txt"
+        inputs.write_text("one")
+
+        def oracle(*options, main="dev.horizonlab.parity.VanillaFoodOracle", side="client", mode=None, **variables):
+            env = dict(self.env, JAVA_HOME=str(self.bin.parent), GITHUB_ACTIONS="true", GITHUB_WORKFLOW="parity-hosted")
+            env.update(variables)
+            jar = "client.jar" if side == "client" else "server-game.jar"
+            cp = os.pathsep.join(map(str, (folder / "classes", folder / jar, folder / "library.jar")))
+            result = self.subprocess.run(["java", *options, "-Xmx512M", "-cp", cp, main, mode or side, str(folder)],
+                                         env=env, stdin=self.subprocess.DEVNULL, capture_output=True, text=True, check=True)
+            return result.stdout.strip(), self.last()["reason"]
+
+        option = "-XX:CICompilerCount=2"
+        self.assertEqual(oracle(GITHUB_WORKFLOW="parity"), ("one", "no-record"))
+        self.assertEqual(oracle(), (f"one {option}", "no-record"))
+        self.assertEqual(oracle(), (f"one {option}", "hit"))
+        self.assertEqual(oracle(GITHUB_WORKFLOW="parity"), ("one", "hit"))
+        inputs.write_text("two")
+        self.assertEqual(oracle(), (f"two {option}", "input-content"))
+        self.assertEqual(oracle(side="server"), (f"two {option}", "no-record"))
+        self.assertEqual(oracle("-XX:CICompilerCount=3")[0], "two -XX:CICompilerCount=3")
+        self.assertEqual(oracle("@options")[0], "two")
+        self.assertEqual(oracle(mode="export")[0], "two")
+        self.assertEqual(oracle(main="net.minecraft.server.Main")[0], "two")
+        for name in ("PortalPersistence", "RedstonePersistence", "FoodStorage", "ActiveEffects",
+                     "RegisteredPlayerCombat", "PlayerHurt",
+                     "AttributeMapQueries", "StoredConsume", "JavaIdentityMap"):
+            self.assertEqual(oracle(main=f"dev.horizonlab.parity.Vanilla{name}Oracle")[0], "two")
+        self.assertEqual(oracle(GITHUB_ACTIONS="false")[0], "two")
+        self.assertEqual(oracle(JAVA_HOME=str(self.bin))[0], "two")
+        self.assertEqual(oracle(JDK_JAVA_OPTIONS="-Xmx1g"), ("two", "passthrough-jvm-options"))
+        self.assertEqual(oracle(PARITY_JAVA_CACHE="0"), ("two", "passthrough-off"))
+        self.release.write_text('IMPLEMENTOR_VERSION="Other-25"\n')
+        self.assertEqual(oracle()[0], "two")
+        # A Temurin home can point its bin/java at another JDK with a different vendor.
+        other = self.bin.parent / "other"
+        self.jdk(other)
+        (other / "bin").mkdir()
+        (other / "release").write_text(self.release.read_text())
+        self.release.write_text('IMPLEMENTOR_VERSION="Temurin-25+1"\n')
+        java = self.bin / "java"
+        target = java.rename(other / "bin" / "java")
+        java.symlink_to(target)
+        self.assertEqual(oracle(), ("two", "no-record"))
+        self.assertEqual(oracle(), ("two", "hit"))
+        (other / "release").write_text(self.release.read_text())
+        self.assertEqual(oracle()[0], "two")  # Even another Temurin is outside the selected home.
 
     def test_the_key_holds_the_runtime_behind_the_launcher(self):
         self.assertEqual(self.oracle(), 1)

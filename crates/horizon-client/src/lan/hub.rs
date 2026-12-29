@@ -186,7 +186,7 @@ pub struct HubConfig {
     /// The shapes of the world's levels (their dimension types).
     pub levels: crate::chunk::LevelShapes,
     /// The own seeds of the runtime levels a mod opened with one, by id; the world's seed for
-    /// the others. Kept here, not in `levels`, whose tables are leaked.
+    /// the others. Reopening with a new seed can reuse the same level shapes.
     pub level_seeds: std::collections::BTreeMap<String, i64>,
 }
 
@@ -1159,6 +1159,17 @@ impl Hub {
         hub
     }
 
+    /// Bind a newly lent shell before it encodes any chunks. A level can reopen with the
+    /// same name but a different type and height while this shell is in the spare pool.
+    pub fn bind_region_dimension(&mut self, from: &Hub) {
+        self.config.levels.clone_from(&from.config.levels);
+        if self.config.dimension == from.config.dimension {
+            self.refresh_dimension_shape();
+        } else {
+            self.set_dimension(&from.config.dimension);
+        }
+    }
+
     /// What a region's hub reads of the server's each tick: the rules and settings the game set on it.
     pub fn copy_region_settings(&mut self, from: &Hub) {
         self.ticks = self.ticks.max(from.ticks);
@@ -1980,6 +1991,16 @@ impl Hub {
                 .iter()
                 .filter(|&&c| self.guest(c).is_none() && self.lan.shared.roster_has(c))
                 .count()
+    }
+    /// Whether every player on the server still waits for its first view, as when there is none.
+    /// One a region holds counts as playing: its region ticks on the workers.
+    pub fn only_first_views(&self) -> bool {
+        let waiting = self
+            .guests
+            .simulation_iter()
+            .filter(|g| g.participates_online() && !g.view_sent)
+            .count();
+        self.online_or_away_count() == waiting
     }
     /// Whether an online guest is placed in the level in place (`config.dimension`).
     pub fn here(&self, g: &Guest) -> bool {
@@ -4623,6 +4644,7 @@ impl Hub {
                     *index -= far.partition_point(|idx| *idx < *index);
                 }
                 remove_batch(&mut g.chunk_queue, &taken);
+                g.view_sent |= g.chunk_queue.is_empty();
                 remove_batch(&mut g.far_queue, &far);
             });
         }
@@ -4711,6 +4733,8 @@ impl Hub {
             g.far_retry = None;
             g.far_retry_deferred = false;
             requeue(&mut g.chunk_queue, &g.sent_chunks, (cx, cz), r);
+            // A smaller view may leave nothing to send.
+            g.view_sent |= g.chunk_queue.is_empty();
             if reach > r {
                 requeue_ring(&mut g.far_queue, &g.sent_chunks, (cx, cz), r, reach);
             } else {
@@ -7392,6 +7416,9 @@ impl Hub {
     /// floats. `Hub::collide`'s `stands` sees only a downward step of this move, which a
     /// still player does not send; support at the destination is the same fact.
     fn stands_on_solid_entity(&self, i: usize, at: [f64; 3], ctx: &TickCtx) -> bool {
+        if self.mod_box_supports(&self.guests[i], at) {
+            return true;
+        }
         let width = self.guests[i].dimensions().width;
         !ctx.entities.is_empty()
             && (ctx
@@ -8567,6 +8594,11 @@ impl Hub {
             entering.weather,
         );
         self.config.dimension = dimension.to_owned();
+        self.refresh_dimension_shape();
+    }
+
+    fn refresh_dimension_shape(&mut self) {
+        let dimension = &self.config.dimension;
         self.dimension_type = self
             .sync
             .id(

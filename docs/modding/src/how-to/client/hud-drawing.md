@@ -46,6 +46,20 @@ Use `screen_render_background` to draw between the container panel and its slots
 `screen_render_pre` can cancel stock screen drawing; `screen_render_post` runs after
 tooltips even if Pre cancelled. These are the actual container render stages.
 
+`screen_recipe_book_button_pre` fires immediately before the stock recipe book toggle
+draws, even with the book closed. Use `event.screen.id` and `event.screen.menu` to identify
+the screen. The player's own inventory has no menu id. Server menus report
+`minecraft:crafting`, `minecraft:furnace`, `minecraft:blast_furnace` or `minecraft:smoker`.
+`event.rect` is the toggle's `[x, y, width, height]` in GUI pixels. Draw a replacement there
+with `event.draw` and return `Flow::Cancel` to skip both the normal and highlighted sprites.
+
+The button still toggles the book. To consume a physical mouse press, check
+`event.screen.mouse` against the latest bounds for this screen in
+`screen_mouse_button_pressed_pre` and return `Flow::Cancel` there too. On the stock
+inventory screen, controller presses bypass this hook and still toggle the book.
+Refresh the bounds on every draw as opening the book can move the menu. Discard
+them when the screen changes.
+
 `recipe_book_render` draws on the same batch after the **open stock** recipe book's panel,
 current page and alternatives, before Foreground and deferred tooltips. `event.rect` is
 the panel in GUI pixels (`[x, y, width, height]`); `event.covers_menu` marks the narrow
@@ -505,3 +519,24 @@ their own (`client_chat_received`, `render_name_tag`).
 
 `tab_list_players(entries)` runs while the player list is held up, with every listed player in vanilla's order. Reorder
 `entries` or remove some, and the rows, faces and narration follow. The list still stops at 80 rows.
+
+## Scaling and scrolling a tooltip
+
+`render_tooltip_transform` runs once the positioner has placed a tooltip. `x`, `y`, `width` and `height` are its
+content box (the frame's sprites reach up to 12 further on every side; vanilla's own art paints about 4 of them, a
+resource pack or tooltip style may use all 12); set `scale` to shrink or grow the whole tooltip about `(x, y)` and `offset`
+to move it afterwards. Nothing keeps the result on screen, which is what lets a mod scroll a tooltip taller than the
+screen:
+
+```rust
+fn render_tooltip_transform(&self, _: &dyn ClientHost, event: &mut RenderTooltipTransformEvent<'_>) {
+    // Shrink a tall tooltip towards half size; the wheel reaches what still hangs off.
+    event.scale = (event.screen_height as f32 / (event.height + 8) as f32).clamp(0.5, 1.0);
+    // Where the frame ends on screen: its sprites reach 12 past the box.
+    let bottom = event.y as f32 + (event.height + 12) as f32 * event.scale;
+    let hidden = (bottom - event.screen_height as f32).max(0.0);
+    event.offset[1] = -self.scrolled().min(hidden);
+}
+```
+
+Here `scrolled` is the mod's own count of what `screen_mouse_scrolled_pre` heard while the tooltip showed.

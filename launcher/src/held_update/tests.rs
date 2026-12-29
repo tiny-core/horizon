@@ -57,6 +57,7 @@ fn plays(id: &str) -> String {
 
 fn unfit(id: &str) -> Unfit {
     Unfit {
+        retry: false,
         id: id.into(),
         name: id.into(),
         version: "1.0".into(),
@@ -463,7 +464,6 @@ fn a_world_at_stake_is_backed_up_or_nothing_is_updated() {
     assert_eq!(fs::read_dir(modded.join("backups")).unwrap().count(), 1);
 }
 
-/// The first save of a renamed instance writes the channel it already followed.
 #[test]
 fn renaming_an_instance_keeps_the_answer_to_stay() {
     let Some(root) = own_home("renaming_an_instance_keeps_the_answer_to_stay") else {
@@ -472,19 +472,8 @@ fn renaming_an_instance_keeps_the_answer_to_stay() {
     two_instances(&root);
     publish(NOV_22);
     stay("modded", NOV_22).unwrap();
-    let rename = |channel| {
-        let edit = |meta: &mut instances::Meta| {
-            meta.name = Some("Other".into());
-            meta.channel = Some(channel);
-        };
-        instances::edit("modded", edit).unwrap();
-        plays("modded")
-    };
-    assert_eq!(rename(instances::Channel::default()), NOV_21);
-    // Following another channel is a choice of what it plays.
-    assert_ne!(instances::Channel::Stable, instances::Channel::default());
-    rename(instances::Channel::Stable);
-    assert_eq!(instances::find("modded").unwrap().held.on, None);
+    instances::edit("modded", |meta| meta.name = Some("Other".into())).unwrap();
+    assert_eq!(plays("modded"), NOV_21);
 }
 
 /// Trying again does what was tried, not what a check found meanwhile; the window shows what going
@@ -853,7 +842,7 @@ fn one_edit_brings_back_the_version_and_its_hold() {
     assert_eq!(now.held.on, None);
 }
 
-/// While the permission question is open, the instance can be moved, put on another channel or
+/// While the permission question is open, the instance can be moved or
 /// deleted: the update it was asked for is then refused.
 #[test]
 fn an_update_is_only_for_the_instance_as_it_was() {
@@ -874,19 +863,14 @@ fn an_update_is_only_for_the_instance_as_it_was() {
     instances::edit("modded", |meta| meta.version = Some(NOV_21.into())).unwrap();
     assert!(unchanged(&was).is_err());
     instances::edit("modded", |meta| meta.version = was.version.clone()).unwrap();
-    assert_eq!(was.channel, instances::Channel::Nightly);
-    let other = instances::Channel::Stable;
-    instances::edit("modded", |meta| meta.channel = Some(other)).unwrap();
-    assert!(unchanged(&was).is_err());
-    instances::edit("modded", |meta| meta.channel = Some(was.channel)).unwrap();
     assert_eq!(unchanged(&was), Ok(()));
     fs::remove_dir_all(&was.home).unwrap();
     assert!(unchanged(&was).is_err());
 }
 
 #[test]
-fn a_trial_patch_keeps_the_old_build_until_the_player_decides() {
-    let Some(root) = own_home("a_trial_patch_keeps_the_old_build_until_the_player_decides") else {
+fn a_patch_warns_without_holding_back_otherwise_ready_mods() {
+    let Some(root) = own_home("a_patch_warns_without_holding_back_otherwise_ready_mods") else {
         return;
     };
     let home = two_instances(&root);
@@ -894,33 +878,69 @@ fn a_trial_patch_keeps_the_old_build_until_the_player_decides() {
     world(&home, "hills", "Hollow Hills");
     let found = |_: &Path, _: &str| {
         Ok(Mods {
-            total: 1,
+            total: 2,
+            checked: vec![
+                Checked {
+                    id: "ores".into(),
+                    name: "Ores".into(),
+                    version: "1".into(),
+                    patch: true,
+                    untested: true,
+                },
+                Checked {
+                    id: "maps".into(),
+                    name: "Maps".into(),
+                    version: "1".into(),
+                    patch: false,
+                    untested: true,
+                },
+            ]
+            .into(),
             trials: vec![("ores".into(), "1".into())],
             ..Mods::default()
         })
     };
-    let State::Ask(check) = settle_with(found).pop().unwrap().state else {
-        panic!("moved without asking")
+    let blocked = |p: &Path, tag: &str| {
+        let mut mods = found(p, tag)?;
+        mods.unfit.push(unfit("maps"));
+        Ok(mods)
     };
-    assert_eq!(world_names(&check.worlds), ["Hollow Hills"]);
+    let State::Ask(check) = settle_with(blocked).pop().unwrap().state else {
+        panic!("a patch must not hide another mod's refusal")
+    };
+    assert_eq!(check.worlds, [], "no backup for a mod that is only tried");
     stay("modded", NOV_22).unwrap();
-    assert!(matches!(settle_with(found)[0].state, State::Stayed(_)));
+    assert!(matches!(settle_with(blocked)[0].state, State::Stayed(_)));
     assert_eq!(plays("modded"), NOV_21);
+    let note = lines(&settle_with(found)[0]).join("\n");
+    assert_eq!(plays("modded"), NOV_22);
+    assert!(
+        note.contains("Ores: it changes the game's own code")
+            && note.contains("Not tested with this game: Maps"),
+        "{note}"
+    );
 }
 
 #[test]
-fn even_a_successful_trial_backs_up_the_world_before_switching() {
-    let Some(root) = own_home("even_a_successful_trial_backs_up_the_world_before_switching") else {
+fn an_update_asks_about_a_tried_mod_only_when_the_build_dropped_it() {
+    let Some(root) = own_home("an_update_asks_about_a_tried_mod_only_when_the_build_dropped_it")
+    else {
         return;
     };
     let home = two_instances(&root);
     publish(NOV_22);
-    world(&home, "hills", "Hollow Hills");
+    let folder = home.join(crate::native_mods::INSTALLED);
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("memo.hmod");
+    native_status::tests::write_memo_bundle(&file, "1", std::time::SystemTime::now());
+    fs::write(home.join("horizon-mods.txt"), "mod.memo:true\n").unwrap();
+    let sha = native_status::digest_of_archive(&file).unwrap();
+    crate::native_mods::tests::save_world(&home, "Hollow Hills", "memo");
     let was = instances::find("modded").unwrap();
     let plan = judge(&was, NOV_21, NOV_22, |_, _| {
         Ok(Mods {
             total: 1,
-            trials: vec![("ores".into(), "1".into())],
+            trials: vec![("memo".into(), "1".into())],
             ..Mods::default()
         })
     })
@@ -929,12 +949,97 @@ fn even_a_successful_trial_backs_up_the_world_before_switching() {
     let dir = backend::version_dir(built);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(backend::COMPLETE), "").unwrap();
-    fs::write(dir.join("native-mods.json"), r#"{"mods":[],"left_out":[]}"#).unwrap();
+    let after = NativeAfter {
+        home: tempfile::tempdir().unwrap(),
+        mods: native_status::enabled_now(&home),
+    };
+    assert_eq!(after.mods, [("memo".into(), "1".into(), Some(sha.clone()))]);
+    let check = plan.for_native().unwrap();
+    let memo = serde_json::json!([{"id": "memo", "version": "1", "sha256": sha, "trial": true}]);
+    let tried = serde_json::json!({"mods": memo, "left_out": []});
+    let dropped = serde_json::json!({"mods": [], "left_out": memo});
+    let switch = |record: &serde_json::Value, agreed: &BackUp| {
+        fs::write(dir.join("native-mods.json"), record.to_string()).unwrap();
+        switch_native_with(&was, &check, &after, agreed, built, |_, mods, before| {
+            before(mods)
+        })
+    };
+    // Left out of the build, with a world the build didn't ask about.
+    assert_eq!(switch(&dropped, &BackUp::Ask), Err(changed().into()));
+    assert_eq!(plays("modded"), NOV_21);
+    assert!(!home.join("backups").exists());
+    // Nor when the worlds can't be read.
+    let (saves, aside) = (home.join("saves"), home.join("aside"));
+    fs::rename(&saves, &aside).unwrap();
+    fs::write(&saves, "").unwrap();
+    assert!(switch(&dropped, &BackUp::Ask).is_err());
+    assert_eq!(plays("modded"), NOV_21);
+    fs::remove_file(&saves).unwrap();
+    fs::rename(&aside, &saves).unwrap();
+    // Nothing was left out.
+    switch(&tried, &BackUp::Ask).unwrap();
+    let now = instances::find("modded").unwrap();
+    assert_eq!(now.version.as_deref(), Some(built));
+    assert!(!home.join("backups").exists());
+    // Left out, and the player agreed.
+    instances::edit("modded", |meta| {
+        meta.version = was.version.clone();
+        meta.held = was.held.clone();
+    })
+    .unwrap();
+    let worlds = worlds::list(&home);
+    let agreed = BackUp::shown(&[(&worlds[0], vec!["memo".into()])]);
+    // Not for this mod, or its world is gone from the saves.
+    let other = BackUp::shown(&[(&worlds[0], vec!["maps".into()])]);
+    assert_eq!(switch(&dropped, &other), Err(changed().into()));
+    fs::rename(&saves, &aside).unwrap();
+    assert_eq!(switch(&dropped, &agreed), Err(changed().into()));
+    fs::rename(&aside, &saves).unwrap();
+    switch(&dropped, &agreed).unwrap();
+    assert_eq!(fs::read_dir(home.join("backups")).unwrap().count(), 1);
+}
+
+/// The plan named the world for another mod: the one the build dropped is still asked about.
+#[test]
+fn a_world_the_plan_named_is_not_agreed_to_for_a_mod_the_build_dropped() {
+    let Some(root) =
+        own_home("a_world_the_plan_named_is_not_agreed_to_for_a_mod_the_build_dropped")
+    else {
+        return;
+    };
+    let home = two_instances(&root);
+    publish(NOV_22);
+    fs::write(home.join("horizon-mods.txt"), "").unwrap();
+    world(&home, "hills", "Hollow Hills");
+    let was = instances::find("modded").unwrap();
+    let built = "native-dropped";
+    let dir = backend::version_dir(built);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(backend::COMPLETE), "").unwrap();
     let after = NativeAfter {
         home: tempfile::tempdir().unwrap(),
         mods: Vec::new(),
     };
-    if let Some(check) = plan.for_native(false) {
+    let switch = |planned: &str| {
+        // `ores` is in the world and was left out by the build; its row has no digest, so the
+        // record names no installed file.
+        fs::write(
+            dir.join("native-mods.json"),
+            r#"{"mods":[],"left_out":[{"id":"ores"}]}"#,
+        )
+        .unwrap();
+        let check = Check {
+            on: NOV_21.into(),
+            to: NOV_22.into(),
+            mods: mods(
+                vec![Fitting {
+                    drops: true,
+                    ..fitting("ores")
+                }],
+                vec![unfit(planned)],
+            ),
+            worlds: worlds::list(&home),
+        };
         switch_native_with(
             &was,
             &check,
@@ -943,15 +1048,38 @@ fn even_a_successful_trial_backs_up_the_world_before_switching() {
             built,
             |_, mods, before| before(mods),
         )
-        .unwrap();
-    } else {
-        play_native(&was, built).unwrap();
-    }
-    assert_eq!(
-        instances::find("modded").unwrap().version.as_deref(),
-        Some(built)
-    );
+    };
+    assert_eq!(switch("maps"), Err(changed().into()));
+    assert!(!home.join("backups").exists());
+    switch("ores").unwrap();
     assert_eq!(fs::read_dir(home.join("backups")).unwrap().count(), 1);
+}
+
+#[test]
+fn the_worlds_of_an_update_are_named_with_what_happens_to_their_mods() {
+    let home = tempfile::tempdir().unwrap();
+    world(home.path(), "hills", "Hollow Hills");
+    let text = |mods| {
+        let worlds = at_stake(home.path(), &mods).unwrap();
+        worlds_text(&Check {
+            on: NOV_21.into(),
+            to: NOV_22.into(),
+            mods,
+            worlds,
+        })
+    };
+    let off = text(mods(vec![], vec![unfit("ores")]));
+    assert!(
+        off.contains("without ores") && off.contains("Hollow Hills"),
+        "{off}"
+    );
+    // Another version of it that drops content is warned about too.
+    let other = Fitting {
+        drops: true,
+        ..fitting("ores")
+    };
+    let dropped = text(mods(vec![other], vec![]));
+    assert!(dropped.contains("Hollow Hills"), "{dropped}");
 }
 
 #[test]
@@ -1141,4 +1269,306 @@ fn a_failed_download_before_a_trial_offers_both_plans() {
     assert!(retry.shown().mods.fitting.is_empty());
     assert_eq!(retry.shown().mods.unfit[0].id, "ores");
     assert_eq!(world_names(&retry.shown().worlds), ["Hollow Hills"]);
+}
+
+#[test]
+fn historical_transport_offers_retry_before_changing_a_held_instance() {
+    let Some(root) = own_home("historical_transport_offers_retry_before_changing_a_held_instance")
+    else {
+        return;
+    };
+    let home = two_instances(&root);
+    publish(NOV_22);
+    // A previous decision to skip a version is not consent to skip a failed check.
+    instances::edit("modded", |m| m.held.without = vec!["ores 1.0".into()]).unwrap();
+    let before = instances::find("modded").unwrap().held;
+    let waiting = settle_with(|_, _| {
+        Ok(mods(
+            vec![],
+            vec![Unfit {
+                retry: true,
+                ..unfit("ores")
+            }],
+        ))
+    });
+    assert!(
+        matches!(waiting.first().map(|w|&w.state),Some(State::Ask(c)) if c.mods.retry() && c.mods.unfit[0].id=="ores")
+    );
+    assert_eq!(plays("modded"), NOV_21);
+    assert_eq!(instances::find("modded").unwrap().held, before);
+    assert_eq!(
+        fs::read_to_string(home.join("horizon-mods.txt")).unwrap(),
+        "mod.ores:true\n"
+    );
+}
+
+#[test]
+fn historical_transport_needs_explicit_cli_consent_to_skip() {
+    let Some(root) = own_home("historical_transport_needs_explicit_cli_consent_to_skip") else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    let interrupted = |_: &Path, _: &str| {
+        Ok(mods(
+            vec![],
+            vec![Unfit {
+                retry: true,
+                ..unfit("ores")
+            }],
+        ))
+    };
+    let why = update_named_with("modded", false, interrupted, &|_, _| {}).unwrap_err();
+    assert!(
+        why.contains("--without-failed") && why.contains("ores"),
+        "{why}"
+    );
+    assert_eq!(plays("modded"), NOV_21);
+}
+
+#[test]
+fn historical_retry_with_other_trials_directs_the_player_to_the_window() {
+    let Some(root) =
+        own_home("historical_retry_with_other_trials_directs_the_player_to_the_window")
+    else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    let waiting = settle_with(|_, _| {
+        Ok(Mods {
+            trials: vec![("hud".into(), "1".into())],
+            ..mods(
+                vec![],
+                vec![Unfit {
+                    retry: true,
+                    ..unfit("ores")
+                }],
+            )
+        })
+    });
+    let shown = lines(&waiting[0]).join("\n");
+    assert!(
+        shown.contains("launcher window") && !shown.contains("--without-failed"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn historical_exclusion_cannot_turn_into_a_trial_at_the_switch() {
+    let Some(root) = own_home("historical_exclusion_cannot_turn_into_a_trial_at_the_switch") else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    let was = instances::find("modded").unwrap();
+    let plan = judge(&was, NOV_21, NOV_22, |_, _| {
+        Ok(mods(vec![], vec![unfit("ores")]))
+    })
+    .unwrap();
+    let new_trial = Mods {
+        trials: vec![("ores".into(), "1.0".into())],
+        ..Mods::default()
+    };
+    let result = if let Some(check) = plan.for_native() {
+        let after = NativeAfter {
+            home: tempfile::tempdir().unwrap(),
+            mods: vec![],
+        };
+        switch_native_with(
+            &was,
+            &check,
+            &after,
+            &BackUp::Ask,
+            "native-unshown",
+            |_, _, _| Err(NotInstalled::Changed(Box::new(new_trial.clone()))),
+        )
+    } else {
+        Ok(())
+    };
+    assert_eq!(result, Err(changed().into()));
+    assert_eq!(plays("modded"), NOV_21);
+}
+
+#[test]
+fn historical_trial_in_the_built_record_needs_consent_even_if_the_files_match() {
+    let Some(root) =
+        own_home("historical_trial_in_the_built_record_needs_consent_even_if_the_files_match")
+    else {
+        return;
+    };
+    let home = two_instances(&root);
+    list_maps(&home, "1.0");
+    publish(NOV_22);
+    let was = instances::find("modded").unwrap();
+    let built = "native-recovered";
+    let dir = backend::version_dir(built);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(backend::COMPLETE), "").unwrap();
+    fs::write(
+        dir.join("native-mods.json"),
+        r#"{"mods":[{"id":"maps","version":"1.1","sha256":"same","trial":true}],"left_out":[]}"#,
+    )
+    .unwrap();
+    let check = Check {
+        on: NOV_21.into(),
+        to: NOV_22.into(),
+        mods: mods(vec![fitting("maps")], vec![]),
+        worlds: vec![],
+    };
+    let after = NativeAfter {
+        home: tempfile::tempdir().unwrap(),
+        mods: vec![("maps".into(), "1.1".into(), Some("same".into()))],
+    };
+    let result = switch_native_with(
+        &was,
+        &check,
+        &after,
+        &BackUp::Ask,
+        built,
+        |_, mods, before| before(mods),
+    );
+    assert_eq!(result, Err(changed().into()));
+    assert_eq!(plays("modded"), NOV_21);
+}
+
+#[test]
+fn a_missing_held_build_can_be_reinstalled_without_losing_the_hold() {
+    let Some(root) = own_home("a_missing_held_build_can_be_reinstalled_without_losing_the_hold")
+    else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    fs::remove_dir_all(backend::version_dir(NOV_21)).unwrap();
+    let i = instances::find("modded").unwrap();
+    assert!(i.resolve_version(None).unwrap_err().contains(NOV_21));
+    assert_eq!(i.missing_pin(&backend::installed()), Some(NOV_21));
+    assert_eq!(held_back(&i), Some((NOV_21.into(), NOV_22.into())));
+    publish(NOV_23);
+    let target = instances::manual_install_target("modded".into()).unwrap();
+    publish(NOV_21);
+    instances::finish_manual_install(&target, NOV_21).unwrap();
+    assert_eq!(plays("modded"), NOV_21);
+    assert!(instances::find("modded").unwrap().follows_horizon());
+    settle_with(|_, _| Ok(Mods::default()));
+    assert_eq!(plays("modded"), NOV_23);
+}
+
+#[test]
+fn a_missing_held_build_never_advances_to_an_older_nightly() {
+    let Some(root) = own_home("a_missing_held_build_never_advances_to_an_older_nightly") else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    settle_with(|_, _| Ok(Mods::default()));
+    fs::remove_dir_all(backend::version_dir(NOV_22)).unwrap();
+    assert!(settle_with(|_, _| Ok(Mods::default())).is_empty());
+    assert!(instances::find("modded")
+        .unwrap()
+        .resolve_version(None)
+        .is_err());
+}
+
+#[test]
+fn replacing_a_mod_during_a_check_discards_the_result() {
+    let Some(root) = own_home("replacing_a_mod_during_a_check_discards_the_result") else {
+        return;
+    };
+    let home = two_instances(&root);
+    publish(NOV_22);
+    settle_with(|_, _| {
+        fs::write(home.join("horizon-mods/ores.hmod"), "gems").unwrap();
+        Ok(Mods::default())
+    });
+    assert_eq!(plays("modded"), NOV_21);
+    settle_with(|_, _| Ok(Mods::default()));
+    assert_eq!(plays("modded"), NOV_22);
+}
+
+#[test]
+fn a_damaged_stay_choice_keeps_the_working_build() {
+    let Some(root) = own_home("a_damaged_stay_choice_keeps_the_working_build") else {
+        return;
+    };
+    two_instances(&root);
+    publish(NOV_22);
+    let path = root.join("launcher/instances.json");
+    let mut store: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    store["instances"]["modded"]["held"]["stayed"] = true.into();
+    fs::write(path, store.to_string()).unwrap();
+    assert_eq!(plays("modded"), NOV_21);
+}
+
+#[test]
+fn offline_recovery_of_a_missing_build_backs_up_before_moving() {
+    let Some(root) = own_home("offline_recovery_of_a_missing_build_backs_up_before_moving") else {
+        return;
+    };
+    let home = two_instances(&root);
+    publish(NOV_22);
+    world(&home, "mine", "Mine");
+    assert!(recover_missing("modded", NOV_21, NOV_22).is_err());
+    fs::remove_dir_all(backend::version_dir(NOV_21)).unwrap();
+    let waiting = settle_with(|_, _| Err("offline".into()));
+    assert!(matches!(waiting[0].state, State::Unknown(_)));
+    assert!(instances::find("modded")
+        .unwrap()
+        .resolve_version(None)
+        .is_err());
+    let backups = home.join("backups");
+    fs::write(&backups, "occupied").unwrap();
+    assert!(recover_missing("modded", NOV_21, NOV_22).is_err());
+    assert_eq!(
+        instances::find("modded").unwrap().held.on.as_deref(),
+        Some(NOV_21)
+    );
+    fs::remove_file(&backups).unwrap();
+    publish(NOV_23);
+    assert!(recover_missing("modded", NOV_21, NOV_22).is_err());
+    recover_missing("modded", NOV_21, NOV_23).unwrap();
+    assert_eq!(plays("modded"), NOV_23);
+    let path = fs::read_dir(backups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut backup = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    assert!(backup.by_name("mine/level.dat").is_ok());
+    assert_eq!(
+        fs::read(home.join("horizon-mods/ores.hmod")).unwrap(),
+        b"ores"
+    );
+}
+
+#[test]
+fn same_day_recovery_without_publication_times_needs_confirmation() {
+    let Some(root) = own_home("same_day_recovery_without_publication_times_needs_confirmation")
+    else {
+        return;
+    };
+    let home = two_instances(&root);
+    let other = "nightly-2026-11-21-2222222";
+    publish(other);
+    fs::remove_dir_all(backend::version_dir(NOV_21)).unwrap();
+    world(&home, "mine", "Mine");
+    let waiting = settle_with(|_, _| Ok(Mods::default()));
+    assert!(matches!(
+        waiting.as_slice(),
+        [Waiting {
+            state: State::Unknown(_),
+            ..
+        }]
+    ));
+    assert!(update_named_with("modded", false, |_, _| Ok(Mods::default()), &|_, _| {}).is_err());
+    assert_eq!(
+        instances::find("modded").unwrap().held.on.as_deref(),
+        Some(NOV_21)
+    );
+    assert!(!home.join("backups").exists());
+    recover_missing("modded", NOV_21, other).unwrap();
+    assert_eq!(plays("modded"), other);
+    assert_eq!(fs::read_dir(home.join("backups")).unwrap().count(), 1);
 }

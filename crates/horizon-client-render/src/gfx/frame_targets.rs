@@ -30,6 +30,7 @@ pub(crate) enum Kind {
     PackAtlas,
     ItemPicture,
     Pack,
+    GuiAtlas,
 }
 
 impl Kind {
@@ -62,6 +63,7 @@ impl Kind {
             Kind::Pack => {
                 "no room for what the shader pack draws into; frames are skipped until there is"
             }
+            Kind::GuiAtlas => "GUI sprites draw without the resource pack's shader",
         }
     }
 }
@@ -304,10 +306,7 @@ impl super::Renderer {
         self.queue
             .submit(frame.copies.into_iter().chain([encoder.finish()]));
         if let Some(surface) = frame.surface {
-            // As the frame's own present would (Wayland's frame callbacks).
-            if self.config.present_mode == wgpu::PresentMode::Fifo {
-                self.window.pre_present_notify();
-            }
+            self.pre_present();
             self.queue.present(surface);
         }
         if frame.generated.is_some() {

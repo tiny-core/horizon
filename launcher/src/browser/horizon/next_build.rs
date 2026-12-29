@@ -33,6 +33,19 @@ pub struct Unfit {
     pub name: String,
     pub version: String,
     pub why: String,
+    /// A patch could not be checked because the old source was unreachable.
+    pub retry: bool,
+}
+
+/// The installed files, including those that need no action. A successful
+/// comparison establishes compatibility with the build's API, not a test run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub patch: bool,
+    pub untested: bool,
 }
 
 /// The mods turned on in a game folder, against a build.
@@ -40,6 +53,10 @@ pub struct Unfit {
 pub struct Mods {
     /// How many are turned on.
     pub total: usize,
+    pub checked: Box<[Checked]>,
+    /// A follower can move without replacing a game patch. An explicit native
+    /// update still looks for replacements and requires a complete build plan.
+    pub following: bool,
     pub fitting: Vec<Fitting>,
     pub unfit: Vec<Unfit>,
     /// Native patches the build can only try, by id and version.
@@ -51,6 +68,24 @@ pub struct Mods {
 }
 
 impl Mods {
+    pub fn unchanged(&self) -> impl Iterator<Item = &Checked> {
+        self.checked.iter().filter(|m| {
+            !self.fitting.iter().any(|f| f.id == m.id) && !self.unfit.iter().any(|u| u.id == m.id)
+        })
+    }
+
+    pub fn untested(&self, m: &Unfit) -> bool {
+        m.retry || self.checked.iter().any(|c| c.id == m.id && c.untested)
+    }
+
+    pub fn patch(&self, id: &str) -> bool {
+        self.checked.iter().any(|m| m.id == id && m.patch)
+    }
+
+    pub fn retry(&self) -> bool {
+        self.unfit.iter().any(|m| m.retry)
+    }
+
     /// Whether both do the same to the same mods, in whatever order and words.
     fn same_plan(&self, other: &Self) -> bool {
         let files = |mods: &Self| {
@@ -60,12 +95,15 @@ impl Mods {
         };
         let left = |mods: &Self| {
             let left = mods.unfit.iter();
-            let mut left: Vec<_> = left.map(|m| (m.id.clone(), m.version.clone())).collect();
+            let mut left: Vec<_> = left
+                .map(|m| (m.id.clone(), m.version.clone(), m.retry))
+                .collect();
             left.sort();
             left
         };
         files(self) == files(other)
             && left(self) == left(other)
+            && self.checked == other.checked
             && self.trials == other.trials
             && self.requirements == other.requirements
     }
@@ -106,7 +144,10 @@ struct Found {
     version: String,
     manifest: Manifest,
     native: bool,
+    patch: bool,
+    untested: bool,
     trial: bool,
+    retry: bool,
     /// Why the build doesn't load it, when it is known not to.
     why: Option<String>,
 }
@@ -146,7 +187,17 @@ fn read<'a>(
         name,
         version: manifest.version.clone(),
         native: native.is_some(),
+        patch: native.as_ref().is_some_and(|bundle| {
+            let cargo = bundle
+                .files
+                .get("Cargo.toml")
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| text.parse::<toml::Table>().ok());
+            index::native::changes_game(&manifest, cargo.as_ref()).is_some()
+        }),
+        untested: false,
         trial: false,
+        retry: false,
         manifest,
         why: None,
     };
@@ -167,12 +218,18 @@ fn required(manifest: &Manifest) -> impl Iterator<Item = &String> {
 /// later check decides.
 pub(crate) fn check(home: &Path, tag: &str) -> Result<Mods, String> {
     let _game = crate::game_shader_api::for_build(home, tag);
-    check_from(home, crate::nightly::date_of(tag).is_some(), loaded)
+    check_from(home, crate::nightly::date_of(tag).is_some(), false, loaded)
+}
+
+pub(crate) fn check_follower(home: &Path, tag: &str) -> Result<Mods, String> {
+    let _game = crate::game_shader_api::for_build(home, tag);
+    check_from(home, crate::nightly::date_of(tag).is_some(), true, loaded)
 }
 
 fn check_from(
     home: &Path,
     published: bool,
+    following: bool,
     registry: impl Fn() -> Result<Loaded, String>,
 ) -> Result<Mods, String> {
     let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -183,7 +240,11 @@ fn check_from(
         stop: &|| Ok(()),
         progress: &|_, _| {},
     };
-    plan(&place, &registry, &Mods::default(), |mods, _| Ok(mods)).map_err(|e| match e {
+    let initial = Mods {
+        following,
+        ..Mods::default()
+    };
+    plan(&place, &registry, &initial, |mods, _| Ok(mods)).map_err(|e| match e {
         NotInstalled::Stopped(why) => why,
         // Nothing was promised yet.
         NotInstalled::Changed(_) | NotInstalled::Failed(_) => unreachable!(),
@@ -216,9 +277,20 @@ fn plan<R>(
     // Only a mod that has to be replaced needs the registry.
     let answer = std::cell::OnceCell::new();
     let ask = || answer.get_or_init(registry).as_ref();
-    let found = look(place, &list, &ask, &shown.skipped).map_err(Stopped)?;
+    let found = look(place, &list, &ask, shown).map_err(Stopped)?;
     let mut mods = Mods {
         total: found.len(),
+        following: shown.following,
+        checked: found
+            .iter()
+            .map(|m| Checked {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                version: m.version.clone(),
+                patch: m.patch,
+                untested: m.untested || m.retry,
+            })
+            .collect(),
         trials: found
             .iter()
             .filter(|m| m.trial)
@@ -241,6 +313,8 @@ fn plan<R>(
     // A modpack's own mods move with it, and one from elsewhere has no other version here.
     let replaceable = |m: &&Found| {
         m.why.is_some()
+            && !m.retry
+            && !(shown.following && m.patch)
             && !shown.skipped.iter().any(|(id, _)| *id == m.id)
             && entry_of(&list, &m.id).is_some()
     };
@@ -391,7 +465,7 @@ fn look<'a>(
     place: &Place<'_>,
     list: &installed::Installed,
     registry: &dyn Fn() -> Result<&'a Loaded, &'a String>,
-    skipped: &[(String, String)],
+    shown: &Mods,
 ) -> Result<Vec<Found>, String> {
     let (on, paths) = inventory(place.home)?;
     let mut found = Vec::new();
@@ -399,10 +473,22 @@ fn look<'a>(
         let Some((entry, native, mut m)) = read(place.home, list, &on, &path) else {
             continue;
         };
-        let skip = skipped.iter().find(|(id, _)| *id == m.id);
+        let skip = shown.skipped.iter().find(|(id, _)| *id == m.id);
         m.why = match (skip, native) {
-            (Some((_, why)), _) => Some(why.clone()),
-            (None, Some(bundle)) => native_refusal(bundle, &mut m.trial, place.stop)?,
+            (Some((_, why)), _) => {
+                m.untested = shown.checked.iter().any(|c| c.id == m.id && c.untested);
+                Some(why.clone())
+            }
+            (None, Some(bundle)) => match native_refusal(bundle, &mut m, place.stop) {
+                // Missing historical sources say nothing about the other mods.
+                // The native build still checks this patch before running it.
+                Err(_) if shown.following && m.patch => {
+                    (place.stop)()?;
+                    m.untested = true;
+                    None
+                }
+                result => result?,
+            },
             (None, None) => {
                 let index = registry();
                 // Only the registry knows which game such a mod was made for.
@@ -414,7 +500,7 @@ fn look<'a>(
                     let p = l.index.project(&e.project)?;
                     Some((p, p.versions.iter().find(|v| v.version == e.version)?))
                 });
-                wasm_refusal(&path, listed, place.published)?
+                wasm_refusal(&path, listed, place.published, &mut m.untested)?
             }
         };
         found.push(m);
@@ -435,6 +521,7 @@ fn leave_out(mods: &mut Mods, found: &[Found], has_none: impl Fn(&Found) -> bool
     for m in found.iter().filter(|m| has_none(m)) {
         if let Some(why) = &m.why {
             mods.unfit.push(Unfit {
+                retry: m.retry,
                 id: m.id.clone(),
                 name: m.name.clone(),
                 version: m.version.clone(),
@@ -509,6 +596,7 @@ fn leave_dependents(mods: &mut Mods, found: &[Found]) {
         let library = named(&needed).map_or(needed.as_str(), |m| m.name.as_str());
         mods.fitting.retain(|f| f.id != id);
         mods.unfit.push(Unfit {
+            retry: false,
             id,
             name: m.name.clone(),
             version: m.version.clone(),
@@ -536,6 +624,7 @@ pub(crate) fn without(
         let m = mods.fitting.remove(at);
         mods.skipped.push((id.clone(), why.clone()));
         mods.unfit.push(Unfit {
+            retry: false,
             id: m.id,
             name: m.name,
             version: m.from,
@@ -570,7 +659,7 @@ fn no_answer(why: &str) -> String {
 /// Why the build of this operation leaves native mod `bundle` out.
 fn native_refusal(
     bundle: index::native::Bundle,
-    trial: &mut bool,
+    found: &mut Found,
     stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     let target = crate::game_shader_api::wasm_target();
@@ -589,12 +678,26 @@ fn native_refusal(
         .as_ref()
         .is_some_and(|n| !n.mixin.is_empty() || !n.module.is_empty() || !n.bridge.is_empty());
     Ok(match build.compare(bundle, stop)? {
-        Some(fit::Verdict::Untested { .. }) if patch => {
-            *trial = true;
+        Some(fit::Verdict::Untested { .. }) => {
+            found.untested = true;
+            found.trial = patch;
             None
         }
-        Some(verdict) => fit::left_out_why(&verdict),
-        None => Some(wasm::not_comparable().to_owned()),
+        Some(verdict) => {
+            found.retry = verdict.retry();
+            found.untested = matches!(
+                verdict,
+                fit::Verdict::Patch {
+                    unchecked: true,
+                    ..
+                } | fit::Verdict::NoList { .. }
+            );
+            fit::left_out_why(&verdict)
+        }
+        None => {
+            found.untested = true;
+            None
+        }
     })
 }
 
@@ -604,6 +707,7 @@ fn wasm_refusal(
     path: &Path,
     listed: Option<(&index::Project, &index::Version)>,
     published: bool,
+    untested: &mut bool,
 ) -> Result<Option<String>, String> {
     let package = Package::read(path)?;
     let code = index::Wasm::inspect(&package, path)?.is_some();
@@ -620,9 +724,7 @@ fn wasm_refusal(
         }),
         None => wasm::inspect(&package, path)?,
     };
-    if why.is_none() && wasm::unverified(&package, path)? {
-        return Ok(Some(wasm::not_comparable().to_owned()));
-    }
+    *untested = why.is_none() && code && (!wasm::comparable() || wasm::unverified(&package, path)?);
     Ok(why)
 }
 
@@ -630,7 +732,7 @@ fn wasm_refusal(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotInstalled {
     /// The plan isn't the one the player was shown any more: what it is now.
-    Changed(Mods),
+    Changed(Box<Mods>),
     /// The promised mods that failed, and why; when the reason isn't one mod's, all of them.
     Failed(Vec<(String, String)>),
     /// Something else, which says nothing about a mod.
@@ -646,10 +748,11 @@ pub(crate) fn install_fitting(
     shown: &Mods,
     before: &dyn Fn(&Mods) -> Result<(), NotInstalled>,
     progress: &dyn Fn(&str, f32),
+    stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), NotInstalled> {
     let _game = crate::game_shader_api::for_build(home, tag);
     let published = crate::nightly::date_of(tag).is_some();
-    install_all(home, published, shown, &loaded, before, progress)
+    install_all(home, published, shown, &loaded, before, progress, stop)
 }
 
 fn install_all(
@@ -659,6 +762,7 @@ fn install_all(
     registry: &dyn Fn() -> Result<Loaded, String>,
     before: &dyn Fn(&Mods) -> Result<(), NotInstalled>,
     progress: &dyn Fn(&str, f32),
+    stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), NotInstalled> {
     let _lock =
         crate::browser::lock_home(home).map_err(|e| NotInstalled::Stopped(e.to_string()))?;
@@ -667,12 +771,16 @@ fn install_all(
         home,
         published,
         folder: staging.path(),
-        stop: &|| Ok(()),
+        stop,
         progress,
+    };
+    let before = |mods: &Mods| {
+        stop().map_err(NotInstalled::Stopped)?;
+        before(mods)
     };
     plan(&place, registry, shown, |mods, made| {
         if !mods.same_plan(shown) {
-            return Err(NotInstalled::Changed(mods));
+            return Err(NotInstalled::Changed(Box::new(mods)));
         }
         let Some((l, planner)) = made.filter(|(_, planner)| !planner.steps.is_empty()) else {
             return before(&mods);
@@ -747,7 +855,7 @@ fn native_after_from(
     };
     plan(&place, registry, shown, |mods, made| {
         if !mods.same_plan(shown) {
-            return Err(NotInstalled::Changed(mods));
+            return Err(NotInstalled::Changed(Box::new(mods)));
         }
         let mut new = Vec::new();
         let mut others = Vec::new();

@@ -201,8 +201,7 @@ impl LanHost {
         dim: super::Dim,
         guests: Vec<horizon_client::lan::guest::Guest>,
     ) {
-        // A shell kept from another level (a spare game is reused) holds that level's players.
-        r.hub.set_dimension(&self.hub.config.dimension.clone());
+        r.hub.bind_region_dimension(&self.hub);
         r.hub.copy_region_settings(&self.hub);
         r.native_commands_sent = self.native_commands_sent;
         r.sleep_ignored = self.sleep_ignored.clone();
@@ -1229,12 +1228,17 @@ pub(super) fn mob_meta_sync(
         }
         "minecraft:enderman" => mob_metadata::enderman(e, meta, defaults),
         // Zombie.DATA_DROWNED_CONVERSION_ID (after DATA_BABY_ID and
-        // DATA_SPECIAL_TYPE_ID): the shaking of the conversion under water.
-        "minecraft:zombie" | "minecraft:husk" => {
+        // DATA_SPECIAL_TYPE_ID) and DATA_FROSTBITE_CONVERSION_ID: the shaking
+        // of the conversion under water and of the one in powder snow.
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" => {
             if e.counter2 > 0 {
                 meta.push((18, serializer::BOOLEAN, Value::Bool(true)));
             }
             defaults.push((18, serializer::BOOLEAN, Value::Bool(false)));
+            if e.frostbite_conversion > 0 {
+                meta.push((19, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            defaults.push((19, serializer::BOOLEAN, Value::Bool(false)));
         }
         // Skeleton.DATA_STRAY_CONVERSION_ID (the first entry after Mob's):
         // the shaking of the freezing conversion.
@@ -2520,8 +2524,8 @@ impl Game<'_> {
             e.vertical_collision = d.vertical_collision;
             e.horizontal_collision = d.horizontal_collision;
             // Entity.DATA_SHARED_FLAGS_ID: on fire 1, glowing 0x40 (the Glowing tag).
-            let flags = i8::from(d.fire_ticks > 0)
-                | i8::from(self.tracked_entity_glowing(d.id)) << 6;
+            let flags =
+                i8::from(d.fire_ticks > 0) | i8::from(self.tracked_entity_glowing(d.id)) << 6;
             if flags != 0 {
                 e.meta.push((0, serializer::BYTE, Value::Byte(flags)));
             }
@@ -3096,7 +3100,11 @@ impl Game<'_> {
         // before this tick moves anyone.
         let entities = std::mem::take(&mut host.states);
         // What the guests' moves collide with, as last tick left it.
-        self.guest_entity_collisions(&mut host.hub.entity_colliders, &mut host.hub.solids.ids);
+        self.guest_entity_collisions(
+            &mut host.hub.entity_colliders,
+            &mut host.hub.solids.ids,
+            &mut host.hub.solids.mod_roots,
+        );
         let spawn = self.world_spawn_position();
         // The hub is out of the game while it reads the connections: a panic puts it back.
         let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3537,7 +3545,8 @@ impl Game<'_> {
             // What the guests' moves collide with (a paused tick drains here).
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
             let mut collider_ids = std::mem::take(&mut host.hub.solids.ids);
-            self.guest_entity_collisions(&mut colliders, &mut collider_ids);
+            let mut mod_roots = std::mem::take(&mut host.hub.solids.mod_roots);
+            self.guest_entity_collisions(&mut colliders, &mut collider_ids, &mut mod_roots);
             let spawn = self.world_spawn_position();
             // Pull shared cross-region hides before `tick_level`'s `sync_tab_lists`, so local
             // viewers' `sees_hidden` sets are refreshed before player-list packets go out.
@@ -3549,6 +3558,7 @@ impl Game<'_> {
                 };
                 host.hub.entity_colliders = colliders;
                 host.hub.solids.ids = collider_ids;
+                host.hub.solids.mod_roots = mod_roots;
                 let mut ctx = TickCtx {
                     sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
                     world: &mut self.world,
@@ -3738,7 +3748,7 @@ impl Game<'_> {
             game_mode::forced_game_type(&host.hub.config, published, self.level.hardcore).is_some();
         let spares_operators = host.hub.config.integrated;
         let root = self.world_root.clone();
-        let levels = host.hub.config.levels;
+        let levels = host.hub.config.levels.clone();
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();
@@ -5869,7 +5879,7 @@ mod tests {
                     seed: 0,
                     max_players: 3,
                     integrated: true,
-                    levels: game.level_shapes,
+                    levels: game.level_shapes.clone(),
                     level_seeds: game.levels.runtime.seeds(),
                 };
                 game.lan_host(settings, net, config).unwrap();
@@ -6671,7 +6681,7 @@ mod tests {
                 seed: 0,
                 max_players: 2,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             };
             game.lan_host(settings, net, config).unwrap();
